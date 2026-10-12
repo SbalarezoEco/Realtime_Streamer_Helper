@@ -28,7 +28,7 @@ Asistente conversacional inteligente y ultraligero para micro-streamers en **You
 - **Ingesta de Chat:** `pytchat` (streaming asíncrono en vivo de YouTube sin cuota API) y soporte OBS WebSocket.
 - **IA en la Nube:** Google Gemini Flash (`google-genai` SDK).
 - **IA Local:** `faster-whisper` (`compute_type="int8"` en CPU) y `sentence-transformers` (`all-MiniLM-L6-v2`).
-- **Base de Datos:** SQLite asíncrono con `aiosqlite`.
+- **Base de Datos:** SQLite asíncrono con `aiosqlite` en modo WAL.
 - **Frontend:** HTML5, CSS3, Vanilla JavaScript (sin frameworks pesados).
 
 ---
@@ -43,10 +43,43 @@ El sistema gestiona de forma autónoma 4 tablas en SQLite:
 
 ---
 
+## 🧪 Pruebas Automatizadas
+
+El proyecto incluye una suite completa de pruebas unitarias, de integración y de resiliencia ante usuarios no técnicos:
+```powershell
+# Ejecutar todas las pruebas con pytest
+.\.venv\Scripts\pytest -v tests
+```
+- **17 pruebas automatizadas:**
+  - `tests/test_config.py`: Validación de configuración, sanitización de espacios en API keys y normalización de idiomas.
+  - `tests/test_database.py`: Creación idempotente de tablas SQLite, modo WAL y operaciones CRUD completas.
+  - `tests/test_state_manager.py`: Ciclo de vida de sesión, ventana deslizante, lógica del Gatillo Dual y Smart Backoff.
+  - `tests/test_integration_flow.py`: Verificación del endpoint de salud y ciclo de vida de FastAPI.
+  - `tests/test_user_resilience.py`: Soporte para emojis, caracteres especiales en chat y tolerancia a fallos en campos extra.
+
+---
+
+## 🚀 Inicio Rápido
+
+1. **Crear entorno virtual e instalar dependencias:**
+   ```powershell
+   python -m venv .venv
+   .\.venv\Scripts\pip install -r requirements.txt
+   ```
+2. **Ejecutar el servidor:**
+   ```powershell
+   .\.venv\Scripts\python run.py
+   ```
+3. **Acceder a las interfaces:**
+   - Panel de control: `http://localhost:8000/config`
+   - Widget para OBS: `http://localhost:8000/widget`
+
+---
+
 ## 📋 Plan de Desarrollo
 
 - [x] **Fase 0:** Definición Arquitectónica, Refinamiento (`/grill-me`) y Setup de Plugins.
-- [ ] **Sprint 1:** Modelos SQLite (`aiosqlite`), Gestor de Estado (`AppStateManager`), Configuración y Base Backend.
+- [x] **Sprint 1:** Modelos SQLite (`aiosqlite`), Gestor de Estado (`AppStateManager`), Configuración y Base Backend con Suite de Tests.
 - [ ] **Sprint 2:** WebSockets Hub, Ingesta de YouTube (`pytchat`) y Ventana Deslizante de Contexto.
 - [ ] **Sprint 3:** Audio Service (VAD + `faster-whisper`), Gatillo Dual, Gemini LLM, Validación Semántica y Análisis Post-Stream.
 - [ ] **Sprint 4:** Frontend Dashboard (`/config`), VU-Meter, Widget OBS (`/widget`), Medidor de Combustible y Pruebas E2E.
