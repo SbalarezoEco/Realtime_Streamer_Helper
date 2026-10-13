@@ -1,9 +1,11 @@
 """FastAPI application entrypoint, lifespan and WebSockets management."""
 
+from pathlib import Path
 from contextlib import asynccontextmanager
 from typing import AsyncGenerator
 from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, FileResponse, RedirectResponse
+from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.core.config import get_settings
@@ -129,6 +131,26 @@ def create_app() -> FastAPI:
     # Montar routers REST
     app.include_router(stream_router)
     app.include_router(config_router)
+
+    # Montar archivos estáticos y rutas de interfaz web (Vanilla HTML5/CSS3/JS)
+    base_dir = Path(__file__).resolve().parent
+    static_dir = base_dir / "static"
+    templates_dir = base_dir / "templates"
+
+    if static_dir.exists():
+        app.mount("/static", StaticFiles(directory=str(static_dir)), name="static")
+
+    @app.get("/config", include_in_schema=False)
+    async def serve_config_page():
+        return FileResponse(templates_dir / "config.html")
+
+    @app.get("/widget", include_in_schema=False)
+    async def serve_widget_page():
+        return FileResponse(templates_dir / "widget.html")
+
+    @app.get("/", include_in_schema=False)
+    async def root_redirect():
+        return RedirectResponse(url="/config")
 
     # ==========================================================================
     # Endpoints de WebSockets Segmentados

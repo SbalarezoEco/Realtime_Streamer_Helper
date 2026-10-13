@@ -1,0 +1,179 @@
+/**
+ * OBS Studio Browser Source Widget Controller
+ * 
+ * Escucha eventos por WebSocket en /ws/widget y despliega
+ * las sugerencias de interacción con auto-cierre a los 15 segundos.
+ */
+
+(function () {
+    'use strict';
+
+    const card = document.getElementById('suggestion-card');
+    const badge = document.getElementById('suggestion-badge');
+    const textEl = document.getElementById('suggestion-text');
+    const progressBar = document.getElementById('progress-bar');
+
+    let hideTimeout = null;
+    let ws = null;
+    let reconnectDelay = 1000;
+    const MAX_RECONNECT_DELAY = 10000;
+
+    /**
+     * Sintetizador de sonido sutil (Chime) usando Web Audio API.
+     * Cero dependencias de archivos externos para evitar errores en OBS Browser Source.
+     */
+    function playChime() {
+        try {
+            const AudioContext = window.AudioContext || window.webkitAudioContext;
+            if (!AudioContext) return;
+            const ctx = new AudioContext();
+
+            // Dos tonos armónicos suaves (Re5 -> La5)
+            const notes = [587.33, 880.00];
+            const startTime = ctx.currentTime;
+
+            notes.forEach((freq, idx) => {
+                const osc = ctx.createOscillator();
+                const gain = ctx.createGain();
+
+                osc.type = 'sine';
+                osc.frequency.setValueAtTime(freq, startTime + (idx * 0.08));
+
+                gain.gain.setValueAtTime(0.001, startTime + (idx * 0.08));
+                gain.gain.exponentialRampToValueAtTime(0.12, startTime + (idx * 0.08) + 0.02);
+                gain.gain.exponentialRampToValueAtTime(0.0001, startTime + (idx * 0.08) + 0.45);
+
+                osc.connect(gain);
+                gain.connect(ctx.destination);
+
+                osc.start(startTime + (idx * 0.08));
+                osc.stop(startTime + (idx * 0.08) + 0.5);
+            });
+        } catch (e) {
+            console.warn('No se pudo reproducir audio chime:', e);
+        }
+    }
+
+    /**
+     * Muestra la tarjeta de sugerencia y programa su ocultación.
+     */
+    function showSuggestion(data) {
+        if (!card || !textEl || !badge) return;
+
+        // Limpiar temporizadores anteriores si los hubiera
+        if (hideTimeout) {
+            clearTimeout(hideTimeout);
+            hideTimeout = null;
+        }
+
+        // Configurar texto
+        textEl.textContent = data.texto || 'Sugerencia disponible';
+
+        // Configurar badge según el tipo
+        const tipo = (data.tipo || 'rompehielos').toLowerCase();
+        badge.className = 'badge';
+
+        if (tipo.includes('ancla')) {
+            badge.classList.add('badge-ancla');
+            badge.innerHTML = '<span>💡</span> Ancla Narrativa';
+        } else if (tipo.includes('trivia')) {
+            badge.classList.add('badge-trivia');
+            badge.innerHTML = '<span>❓</span> Trivia';
+        } else if (tipo.includes('test') || tipo.includes('prueba')) {
+            badge.classList.add('badge-test');
+            badge.innerHTML = '<span>🧪</span> Calibración OBS';
+        } else {
+            badge.classList.add('badge-rompehielos');
+            badge.innerHTML = '<span>❄️</span> Rompehielos';
+        }
+
+        // Tiempo en pantalla (por defecto 15s)
+        const timeoutSeconds = Number(data.timeout) || 15;
+
+        // Reiniciar animación de la barra de progreso
+        progressBar.style.animation = 'none';
+        // Forzar reflujo
+        void progressBar.offsetWidth;
+        progressBar.style.animation = `shrinkProgress ${timeoutSeconds}s linear forwards`;
+
+        // Reproducir sonido si está habilitado
+        if (data.sonido !== false) {
+            playChime();
+        }
+
+        // Mostrar elemento con transición CSS
+        card.classList.remove('hiding');
+        card.classList.add('visible');
+
+        // Programar ocultamiento automático
+        hideTimeout = setTimeout(() => {
+            hideSuggestion();
+        }, timeoutSeconds * 1000);
+    }
+
+    /**
+     * Oculta suavemente la tarjeta.
+     */
+    function hideSuggestion() {
+        if (!card) return;
+        card.classList.remove('visible');
+        card.classList.add('hiding');
+
+        setTimeout(() => {
+            card.classList.remove('hiding');
+        }, 550);
+    }
+
+    /**
+     * Conecta al WebSocket exclusivo del widget (/ws/widget).
+     */
+    function connectWebSocket() {
+        const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+        const host = window.location.host;
+        const wsUrl = `${protocol}//${host}/ws/widget`;
+
+        console.log(`[OBS Widget] Conectando a ${wsUrl}...`);
+        ws = new WebSocket(wsUrl);
+
+        ws.onopen = function () {
+            console.log('[OBS Widget] Conectado exitosamente al servidor.');
+            reconnectDelay = 1000;
+        };
+
+        ws.onmessage = function (event) {
+            try {
+                const message = JSON.parse(event.data);
+                console.log('[OBS Widget] Mensaje recibido:', message);
+
+                if (message.event === 'nueva_sugerencia') {
+                    showSuggestion(message);
+                }
+            } catch (err) {
+                console.error('[OBS Widget] Error al parsear mensaje:', err);
+            }
+        };
+
+        ws.onclose = function () {
+            console.warn(`[OBS Widget] Conexión cerrada. Reconectando en ${reconnectDelay}ms...`);
+            setTimeout(connectWebSocket, reconnectDelay);
+            reconnectDelay = Math.min(reconnectDelay * 1.5, MAX_RECONNECT_DELAY);
+        };
+
+        ws.onerror = function (error) {
+            console.error('[OBS Widget] Error en WebSocket:', error);
+            ws.close();
+        };
+    }
+
+    // Inicializar conexión
+    window.addEventListener('DOMContentLoaded', connectWebSocket);
+
+    // Permitir pruebas manuales desde consola
+    window.__testWidget = function (text, tipo) {
+        showSuggestion({
+            texto: text || "¡Esta es una sugerencia de prueba para OBS Studio!",
+            tipo: tipo || "rompehielos",
+            timeout: 10
+        });
+    };
+})();

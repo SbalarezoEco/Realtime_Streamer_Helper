@@ -1,0 +1,284 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Panel de Control - Realtime Streamer Helper</title>
+    <link rel="stylesheet" href="/static/css/config.css">
+</head>
+<body>
+
+    <!-- Header Principal -->
+    <header class="header">
+        <div class="brand">
+            <span class="brand-icon">🎙️</span>
+            <div>
+                <h1 class="brand-title">Realtime Streamer Helper</h1>
+                <p class="brand-subtitle">Asistente conversacional inteligente para YouTube Live & OBS Studio</p>
+            </div>
+        </div>
+
+        <div class="header-actions">
+            <!-- Badges de Estado -->
+            <div id="session-badge" class="status-pill status-inactive">
+                <span class="status-dot"></span> Inactiva
+            </div>
+            <div id="ws-badge" class="status-pill status-inactive">
+                <span class="status-dot"></span> Conectando...
+            </div>
+
+            <!-- Botones de Control Principal -->
+            <button id="btn-toggle-session" class="btn btn-success">
+                ▶ Iniciar Sesión
+            </button>
+            <button id="btn-manual-trigger" class="btn btn-warning" title="Fuerza una sugerencia de interacción hacia OBS">
+                ⚡ Disparar Sugerencia Ahora
+            </button>
+            <button id="btn-copy-widget-url" class="btn btn-secondary" title="Copiar URL para OBS Browser Source">
+                📋 Copiar Enlace OBS
+            </button>
+            <a href="/widget" target="_blank" class="btn btn-secondary">
+                👁 Abrir Widget
+            </a>
+        </div>
+    </header>
+
+    <!-- Grid de Secciones del Dashboard -->
+    <main class="dashboard-grid">
+
+        <!-- Card: Medidor de Combustible (Fuel Meter) -->
+        <section class="card" style="grid-column: 1 / -1;">
+            <div class="card-header-line">
+                <h2 class="card-title">⛽ Medidor de Combustible de IA</h2>
+                <span class="badge" style="background: rgba(139, 92, 246, 0.2); color: #C084FC;">Google Gemini Free Tier</span>
+            </div>
+
+            <div class="fuel-meter-container">
+                <div class="fuel-stats">
+                    <div>
+                        <div class="fuel-label">TIEMPO ESTIMADO RESTANTE HOY</div>
+                        <div id="fuel-hours" class="fuel-hours">~24.0h</div>
+                    </div>
+                    <div style="text-align: right;">
+                        <div class="fuel-label">ESTADO DE CUOTA</div>
+                        <div style="font-weight: 700; color: #10B981;">Nivel Óptimo</div>
+                    </div>
+                </div>
+
+                <div class="progress-track">
+                    <div id="fuel-bar-fill" class="progress-fill" style="width: 100%;"></div>
+                </div>
+
+                <div id="fuel-quota-details" class="fuel-label">
+                    Calculando parámetros de inactividad...
+                </div>
+            </div>
+        </section>
+
+        <!-- Card: Conexión YouTube Live -->
+        <section class="card">
+            <div class="card-header-line">
+                <h2 class="card-title">📺 Transmisión en YouTube Live</h2>
+                <div id="chat-status-pill" class="status-pill status-inactive">
+                    <span class="status-dot"></span> Desconectado
+                </div>
+            </div>
+
+            <div class="form-group">
+                <label class="form-label" for="yt-url-input">
+                    URL o ID de la Transmisión
+                    <span id="viewer-count-badge" style="color: var(--secondary);">0 Espectadores</span>
+                </label>
+                <div class="input-with-button">
+                    <input type="text" id="yt-url-input" class="form-control" placeholder="https://youtube.com/live/dQw4w9WgXcQ">
+                    <button id="btn-connect-chat" class="btn btn-primary">Conectar</button>
+                    <button id="btn-disconnect-chat" class="btn btn-secondary" disabled>Desconectar</button>
+                </div>
+                <small style="color: var(--text-muted); font-size: 0.78rem;">
+                    Ingesta de chat local sin consumir cuotas de pago de la API de YouTube.
+                </small>
+            </div>
+
+            <!-- Ventana de Chat en Vivo -->
+            <div class="form-group">
+                <label class="form-label">Chat en Vivo (Ventana Deslizante)</label>
+                <div id="chat-window" class="chat-window">
+                    <div style="color: var(--text-muted); font-style: italic; text-align: center; margin-top: 20px;">
+                        Los mensajes del chat en directo aparecerán aquí...
+                    </div>
+                </div>
+            </div>
+        </section>
+
+        <!-- Card: Audio & VU-Meter en Vivo -->
+        <section class="card">
+            <div class="card-header-line">
+                <h2 class="card-title">🎙️ Audio & VU-Meter en Vivo</h2>
+                <button id="btn-refresh-devices" class="btn btn-secondary" style="padding: 4px 10px; font-size: 0.8rem;">
+                    🔄 Recargar
+                </button>
+            </div>
+
+            <div class="form-group">
+                <label class="form-label" for="audio-device-select">Dispositivo de Micrófono</label>
+                <select id="audio-device-select" class="form-control">
+                    <option value="">Cargando dispositivos...</option>
+                </select>
+            </div>
+
+            <div class="form-group slider-group">
+                <div class="form-label">
+                    <span>Umbral de Ruido (VAD RMS)</span>
+                    <span id="noise-threshold-val" style="color: var(--primary);">0.015</span>
+                </div>
+                <input type="range" id="noise-threshold-slider" min="0.002" max="0.080" step="0.001" value="0.015">
+                <div class="slider-labels">
+                    <span>Sensible (0.002)</span>
+                    <span>Moderado (0.020)</span>
+                    <span>Estricto (0.080)</span>
+                </div>
+            </div>
+
+            <!-- VU-Meter visual -->
+            <div class="vu-meter-box">
+                <div class="vu-info">
+                    <span id="vu-voice-state">Silencio 🤫</span>
+                    <span>RMS: <strong id="vu-rms-value">0.0000</strong></span>
+                </div>
+                <div class="vu-meter-track">
+                    <div id="vu-bar" class="vu-meter-bar"></div>
+                    <div id="vu-marker" class="vu-threshold-marker" style="left: 15%;"></div>
+                </div>
+                <small style="color: var(--text-muted); font-size: 0.75rem;">
+                    La línea blanca indica tu umbral. Cuando la barra verde la cruza, se detecta que estás hablando.
+                </small>
+            </div>
+        </section>
+
+        <!-- Card: Gatillo de Inactividad Dual -->
+        <section class="card">
+            <div class="card-header-line">
+                <h2 class="card-title">⏱️ Gatillo de Inactividad Dual</h2>
+            </div>
+
+            <div class="form-group slider-group">
+                <div class="form-label">
+                    <span>Inactividad del Chat</span>
+                    <span id="chat-inactivity-val" style="color: var(--secondary);">45s</span>
+                </div>
+                <input type="range" id="chat-inactivity-slider" min="10" max="180" step="5" value="45">
+            </div>
+
+            <div class="form-group slider-group">
+                <div class="form-label">
+                    <span>Silencio del Streamer</span>
+                    <span id="voice-inactivity-val" style="color: var(--secondary);">15s</span>
+                </div>
+                <input type="range" id="voice-inactivity-slider" min="5" max="60" step="1" value="15">
+            </div>
+
+            <div class="form-group slider-group">
+                <div class="form-label">
+                    <span>Tiempo de Espera (Cooldown)</span>
+                    <span id="cooldown-val" style="color: var(--secondary);">60s</span>
+                </div>
+                <input type="range" id="cooldown-slider" min="20" max="300" step="10" value="60">
+            </div>
+
+            <div style="display: flex; gap: 16px; align-items: center; justify-content: space-between;">
+                <div class="form-group" style="flex: 1;">
+                    <label class="form-label" for="language-select">Idioma de Sugerencias</label>
+                    <select id="language-select" class="form-control">
+                        <option value="es">Español</option>
+                        <option value="en">Inglés</option>
+                    </select>
+                </div>
+
+                <div style="display: flex; align-items: center; gap: 8px; margin-top: 18px;">
+                    <input type="checkbox" id="chime-checkbox" checked style="width: 18px; height: 18px; cursor: pointer;">
+                    <label for="chime-checkbox" style="font-size: 0.88rem; cursor: pointer;">Sonido Chime en OBS</label>
+                </div>
+            </div>
+
+            <button id="btn-save-config" class="btn btn-primary" style="margin-top: 8px;">
+                💾 Guardar Configuración
+            </button>
+        </section>
+
+        <!-- Card: API Key de Google Gemini -->
+        <section class="card">
+            <div class="card-header-line">
+                <h2 class="card-title">🔑 Google Gemini API</h2>
+                <div id="key-status-badge" class="status-pill status-inactive">
+                    <span class="status-dot"></span> Verificando...
+                </div>
+            </div>
+
+            <div class="form-group">
+                <label class="form-label" for="gemini-api-key">Gemini Flash API Key</label>
+                <div class="input-with-button">
+                    <input type="password" id="gemini-api-key" class="form-control" placeholder="AIzaSy...">
+                    <button id="btn-toggle-key" class="btn btn-secondary" title="Mostrar/Ocultar clave">👁</button>
+                    <button id="btn-save-key" class="btn btn-primary">Guardar</button>
+                </div>
+                <small style="color: var(--text-muted); font-size: 0.8rem;">
+                    Obtén tu clave gratuita en <a href="https://aistudio.google.com/" target="_blank" style="color: var(--secondary); text-decoration: none;">Google AI Studio</a> (Free Tier: 15 RPM / 1500 RPD).
+                </small>
+            </div>
+
+            <!-- Herramienta de Calibración de OBS -->
+            <div style="border-top: 1px solid var(--card-border); padding-top: 16px; margin-top: 4px;">
+                <label class="form-label">🧪 Calibración del Widget en OBS Studio</label>
+                <div style="display: flex; gap: 8px; margin-top: 8px;">
+                    <select id="test-type-select" class="form-control" style="width: 140px;">
+                        <option value="rompehielos">Rompehielos</option>
+                        <option value="ancla_narrativa">Ancla Narrativa</option>
+                        <option value="trivia">Trivia</option>
+                    </select>
+                    <input type="text" id="test-text-input" class="form-control" placeholder="Texto de prueba para OBS...">
+                    <button id="btn-send-test-widget" class="btn btn-secondary">Probar</button>
+                </div>
+            </div>
+        </section>
+
+        <!-- Card: Resumen y Análisis Post-Stream -->
+        <section class="card" style="grid-column: 1 / -1;">
+            <div class="card-header-line">
+                <h2 class="card-title">📊 Resumen y Análisis Post-Stream</h2>
+                <button id="btn-analyze-session" class="btn btn-primary">
+                    📊 Analizar Sesión Post-Stream
+                </button>
+            </div>
+            <p style="color: var(--text-muted); font-size: 0.88rem; line-height: 1.5;">
+                Al terminar tu directo, presiona <strong>Analizar Sesión Post-Stream</strong> para que Gemini Flash extraiga toda la información de la sesión desde SQLite (mensajes, espectadores, tasa de aceptación de sugerencias) y genere un informe ejecutivo con insights de retención y consejos para tu próxima transmisión.
+            </p>
+        </section>
+
+    </main>
+
+    <!-- Modal de Análisis Post-Stream -->
+    <div id="report-modal" class="report-modal" style="display: none;">
+        <div class="report-modal-content">
+            <div class="card-header-line">
+                <h2 class="card-title">📈 Informe Ejecutivo Post-Stream</h2>
+                <button id="btn-close-modal" class="btn btn-secondary" style="padding: 4px 10px;">✕ Cerrar</button>
+            </div>
+
+            <div id="report-content" class="report-body">
+                Cargando informe...
+            </div>
+
+            <div style="display: flex; justify-content: flex-end; gap: 12px;">
+                <button id="btn-download-report" class="btn btn-success">
+                    ⬇️ Descargar Informe (.md)
+                </button>
+            </div>
+        </div>
+    </div>
+
+    <!-- Contenedor de Toasts -->
+    <div id="toast-container" class="toast-container"></div>
+
+    <script src="/static/js/config.js"></script>
+</body>
+</html>

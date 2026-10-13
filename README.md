@@ -55,6 +55,9 @@ Asistente conversacional inteligente y ultraligero para micro-streamers en **You
 | `/api/stream/session/trigger-now`| `POST` | Forzar generación inmediata de sugerencia a demanda (botón de pánico) |
 | `/api/stream/session/analyze` | `POST` | Generar informe analítico post-stream (JSON y Markdown ejecutivo) |
 | `/api/stream/widget/test` | `POST` | Emitir sugerencia de prueba hacia OBS para calibración |
+| `/config` | `GET` | Panel de control web interactivo (Dashboard) |
+| `/widget` | `GET` | Widget optimizado para OBS Studio Browser Source |
+| `/` | `GET` | Redirección automática hacia el dashboard (`/config`) |
 | `/ws/widget` | `WebSocket` | Canal exclusivo para OBS Studio Browser Source |
 | `/ws/dashboard` | `WebSocket` | Canal de telemetría y chat para el panel de control |
 
@@ -62,12 +65,14 @@ Asistente conversacional inteligente y ultraligero para micro-streamers en **You
 
 ## 🧪 Pruebas Automatizadas
 
-El proyecto incluye una suite completa de pruebas unitarias, de integración y de resiliencia ante usuarios no técnicos:
+El proyecto incluye una suite completa de pruebas unitarias, de integración, de interfaz y de resiliencia ante usuarios no técnicos:
 ```powershell
 # Ejecutar todas las pruebas con pytest
 .\.venv\Scripts\pytest -v tests
 ```
-- **42 pruebas automatizadas (100% aprobadas):**
+- **47 pruebas automatizadas (100% aprobadas):**
+  - `tests/test_e2e_user_journey.py`: Simulación integral de la experiencia del streamer (configuración, medidor de combustible, directo, chat, sugerencia, detención y reporte analítico post-stream).
+  - `tests/test_frontend_ui.py`: Entrega de páginas HTML5 (`/config`, `/widget`, `/`), validación estricta de CSS para OBS (fondo transparente y alto contraste) y scripts de WebSockets.
   - `tests/test_audio_service.py`: Detección de energía RMS, buffer circular de audio, arranque/parada y enumeración de dispositivos físicos.
   - `tests/test_llm_service.py`: Generación adaptativa según audiencia (ancla narrativa vs rompehielos), fallback de contingencia sin API Key y cálculo de similitud semántica.
   - `tests/test_trigger_and_validation.py`: Bucle del Gatillo Dual y ciclo completo de validación acústica de 30 segundos con persistencia en SQLite.
@@ -83,6 +88,19 @@ El proyecto incluye una suite completa de pruebas unitarias, de integración y d
   - `tests/test_state_manager.py`: Ciclo de vida de sesión, ventana deslizante, lógica del Gatillo Dual y Smart Backoff.
   - `tests/test_integration_flow.py`: Verificación del endpoint de salud y ciclo de vida de FastAPI.
   - `tests/test_user_resilience.py`: Soporte para emojis, caracteres especiales en chat y tolerancia a fallos en campos extra.
+
+---
+
+## 🎥 Configuración en OBS Studio
+
+1. En **OBS Studio**, añade una nueva fuente: **Navegador (Browser Source)**.
+2. Configura los siguientes parámetros:
+   - **URL:** `http://localhost:8000/widget`
+   - **Ancho (Width):** `800`
+   - **Alto (Height):** `300`
+   - **CSS personalizado:** *(dejar vacío, el widget ya gestiona la transparencia absoluta)*.
+   - **Controlar audio vía OBS:** *(opcional si deseas nivelar el chime sutil desde el mezclador de OBS)*.
+3. Presiona el botón **"Copiar Enlace OBS"** o **"Probar"** en el panel de control (`http://localhost:8000/config`) para verificar la animación.
 
 ---
 
@@ -109,4 +127,4 @@ El proyecto incluye una suite completa de pruebas unitarias, de integración y d
 - [x] **Sprint 1:** Modelos SQLite (`aiosqlite`), Gestor de Estado (`AppStateManager`), Configuración y Base Backend con Suite de Tests.
 - [x] **Sprint 2:** WebSockets Hub Segmentado, Ingesta de YouTube (`pytchat`), Parser de URLs y Control de Sesión.
 - [x] **Sprint 3:** Audio Service (VAD RMS), Gatillo Dual, Gemini LLM (Flash + Similitud Semántica), Ventana de Validación 30s y Análisis Post-Stream.
-- [ ] **Sprint 4:** Frontend Dashboard (`/config`), VU-Meter, Widget OBS (`/widget`), Medidor de Combustible y Pruebas E2E.
+- [x] **Sprint 4:** Frontend Dashboard (`/config`), VU-Meter, Widget OBS (`/widget`), Medidor de Combustible y Suite de Pruebas E2E.
