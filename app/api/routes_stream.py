@@ -1,4 +1,4 @@
-"""Stream, chat and session control API routes."""
+"""Stream, chat, audio and session control API routes."""
 
 from typing import Optional
 from pydantic import BaseModel, Field
@@ -6,7 +6,11 @@ from fastapi import APIRouter, Request, HTTPException
 
 from app.core.state import AppStateManager
 from app.services.chat_service import YouTubeChatService
+from app.services.audio_service import AudioService
+from app.services.trigger_service import TriggerService
+from app.services.post_stream_service import PostStreamService
 from app.api.websockets import ws_manager
+from app.db.crud import get_user_config
 from app.core.logging_config import logger
 
 router = APIRouter(prefix="/api/stream", tags=["Stream & Chat"])
@@ -38,6 +42,15 @@ class TestWidgetRequest(BaseModel):
         le=60,
         description="Tiempo en segundos antes de auto-ocultarse"
     )
+
+
+class StartAudioRequest(BaseModel):
+    device_id: Optional[str] = Field(None, description="ID o índice del dispositivo de entrada")
+    threshold: Optional[float] = Field(None, ge=0.0001, le=1.0, description="Umbral RMS de ruido")
+
+
+class AnalyzeSessionRequest(BaseModel):
+    session_id: Optional[str] = Field(None, description="ID de sesión a analizar (por defecto la activa o última)")
 
 
 # ==============================================================================
@@ -86,6 +99,45 @@ async def get_chat_status(request: Request):
 
 
 # ==============================================================================
+# Endpoints de Captura de Micrófono y Audio
+# ==============================================================================
+
+@router.post("/audio/start")
+async def start_audio_capture(payload: StartAudioRequest, request: Request):
+    """Inicia la captura acústica del micrófono para VAD y telemetría de VU-meter."""
+    audio_service: AudioService = request.app.state.audio_service
+    config = await get_user_config()
+
+    device = payload.device_id if payload.device_id is not None else config.audio_device_id
+    threshold = payload.threshold if payload.threshold is not None else config.umbral_ruido
+
+    res = await audio_service.start(device_id=device, threshold=threshold)
+    return res
+
+
+@router.post("/audio/stop")
+async def stop_audio_capture(request: Request):
+    """Detiene la captura de micrófono."""
+    audio_service: AudioService = request.app.state.audio_service
+    res = await audio_service.stop()
+    return res
+
+
+@router.get("/audio/status")
+async def get_audio_status(request: Request):
+    """Retorna el estado de captura de audio y el nivel RMS actual."""
+    state: AppStateManager = request.app.state.manager
+    audio_service: AudioService = request.app.state.audio_service
+    return {
+        "is_running": audio_service.is_running,
+        "device_id": audio_service.device_id,
+        "noise_threshold": audio_service.noise_threshold,
+        "current_audio_rms": state.current_audio_rms,
+        "is_mic_active": state.is_mic_active
+    }
+
+
+# ==============================================================================
 # Endpoints de Ciclo de Vida de Sesión
 # ==============================================================================
 
@@ -101,6 +153,18 @@ async def start_session(request: Request):
         }
 
     session_id = await state.start_session()
+    # Iniciar captura de audio si no está activa
+    if hasattr(request.app.state, "audio_service") and not request.app.state.audio_service.is_running:
+        config = await get_user_config()
+        await request.app.state.audio_service.start(
+            device_id=config.audio_device_id,
+            threshold=config.umbral_ruido
+        )
+
+    # Iniciar bucle de monitoreo del gatillo
+    if hasattr(request.app.state, "trigger_service") and not request.app.state.trigger_service.is_running:
+        await request.app.state.trigger_service.start()
+
     await ws_manager.broadcast_to_dashboards({
         "event": "session_started",
         "session_id": session_id
@@ -124,6 +188,15 @@ async def stop_session(request: Request):
         }
 
     ended_id = await state.stop_session()
+
+    # Detener bucle de gatillo
+    if hasattr(request.app.state, "trigger_service"):
+        await request.app.state.trigger_service.stop()
+
+    # Detener captura de audio
+    if hasattr(request.app.state, "audio_service") and request.app.state.audio_service.is_running:
+        await request.app.state.audio_service.stop()
+
     await ws_manager.broadcast_to_dashboards({
         "event": "session_stopped",
         "session_id": ended_id
@@ -133,6 +206,51 @@ async def stop_session(request: Request):
         "success": True,
         "message": f"Sesión {ended_id} finalizada.",
         "session_id": ended_id
+    }
+
+
+@router.post("/session/trigger-now")
+async def trigger_suggestion_now(request: Request):
+    """Fuerza la generación de una sugerencia inmediata a demanda (botón manual del streamer)."""
+    state: AppStateManager = request.app.state.manager
+    if not state.is_session_active:
+        raise HTTPException(
+            status_code=400,
+            detail="Debes iniciar la sesión de streaming antes de solicitar sugerencias."
+        )
+
+    trigger_service: TriggerService = request.app.state.trigger_service
+    config = await get_user_config()
+    result = await trigger_service.fire_trigger(language=config.idioma, is_manual=True)
+
+    if not result:
+        raise HTTPException(status_code=500, detail="No se pudo generar la sugerencia en este momento.")
+
+    return {
+        "success": True,
+        "message": "Sugerencia generada a demanda y emitida a OBS Studio.",
+        "sugerencia": result
+    }
+
+
+@router.post("/session/analyze")
+async def analyze_session(payload: AnalyzeSessionRequest, request: Request):
+    """Ejecuta el análisis post-stream de la sesión mediante Gemini Flash."""
+    state: AppStateManager = request.app.state.manager
+    target_id = payload.session_id or state.session_id
+
+    if not target_id:
+        raise HTTPException(
+            status_code=400,
+            detail="No se encontró un ID de sesión para analizar. Inicia o selecciona una sesión."
+        )
+
+    post_stream_service: PostStreamService = request.app.state.post_stream_service
+    analysis_result = await post_stream_service.generate_analysis(target_id)
+
+    return {
+        "success": True,
+        "data": analysis_result
     }
 
 
@@ -154,7 +272,7 @@ async def test_obs_widget(payload: TestWidgetRequest):
     # Emitir exclusivamente a los widgets de OBS
     await ws_manager.broadcast_to_widgets(test_event)
 
-    # Notificar también al dashboard para que el streamer sepa que se emitió la prueba
+    # Notificar también al dashboard
     await ws_manager.broadcast_to_dashboards({
         "event": "widget_test_emitted",
         "data": test_event

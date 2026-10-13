@@ -41,11 +41,19 @@ Asistente conversacional inteligente y ultraligero para micro-streamers en **You
 | Ruta | Método / Protocolo | Descripción |
 | :--- | :--- | :--- |
 | `/api/health` | `GET` | Estado del sistema, gestor de estado y clientes conectados |
+| `/api/config` | `GET` / `PUT` | Consulta y actualización de configuración del usuario en SQLite |
+| `/api/config/audio-devices` | `GET` | Enumeración de micrófonos y dispositivos de audio del sistema |
+| `/api/config/fuel-meter` | `GET` | Estimación de horas de transmisión restantes (Medidor de Combustible) |
 | `/api/stream/chat/connect` | `POST` | Conectar al chat en vivo mediante URL o ID de YouTube |
 | `/api/stream/chat/disconnect` | `POST` | Desconectar el servicio de chat |
 | `/api/stream/chat/status` | `GET` | Estado del chat y mensajes en la ventana deslizante |
-| `/api/stream/session/start` | `POST` | Iniciar sesión oficial de streaming (activa persistencia SQLite) |
+| `/api/stream/audio/start` | `POST` | Iniciar captura de audio y VAD para el micrófono seleccionado |
+| `/api/stream/audio/stop` | `POST` | Detener captura de audio |
+| `/api/stream/audio/status` | `GET` | Estado del micrófono, RMS actual y actividad de voz |
+| `/api/stream/session/start` | `POST` | Iniciar sesión oficial de streaming (activa persistencia SQLite y gatillo) |
 | `/api/stream/session/stop` | `POST` | Finalizar sesión activa de streaming |
+| `/api/stream/session/trigger-now`| `POST` | Forzar generación inmediata de sugerencia a demanda (botón de pánico) |
+| `/api/stream/session/analyze` | `POST` | Generar informe analítico post-stream (JSON y Markdown ejecutivo) |
 | `/api/stream/widget/test` | `POST` | Emitir sugerencia de prueba hacia OBS para calibración |
 | `/ws/widget` | `WebSocket` | Canal exclusivo para OBS Studio Browser Source |
 | `/ws/dashboard` | `WebSocket` | Canal de telemetría y chat para el panel de control |
@@ -59,7 +67,12 @@ El proyecto incluye una suite completa de pruebas unitarias, de integración y d
 # Ejecutar todas las pruebas con pytest
 .\.venv\Scripts\pytest -v tests
 ```
-- **29 pruebas automatizadas (100% aprobadas):**
+- **42 pruebas automatizadas (100% aprobadas):**
+  - `tests/test_audio_service.py`: Detección de energía RMS, buffer circular de audio, arranque/parada y enumeración de dispositivos físicos.
+  - `tests/test_llm_service.py`: Generación adaptativa según audiencia (ancla narrativa vs rompehielos), fallback de contingencia sin API Key y cálculo de similitud semántica.
+  - `tests/test_trigger_and_validation.py`: Bucle del Gatillo Dual y ciclo completo de validación acústica de 30 segundos con persistencia en SQLite.
+  - `tests/test_post_stream.py`: Generación de informe post-stream ejecutivo (Markdown y métricas clave) para sesiones con y sin actividad.
+  - `tests/test_config_api.py`: Endpoints REST para configuración del usuario, medidor de combustible, disparo manual y análisis post-stream.
   - `tests/test_youtube_parser.py`: Parser tolerante para URLs estándar, cortas, `/live/`, parámetros accidentales y mensajes claros ante links de canales.
   - `tests/test_websockets.py`: Aislamiento estricto de canales (/ws/widget vs /ws/dashboard) y poda de conexiones caídas.
   - `tests/test_websockets_e2e.py`: Conexión e intercambio de estado en endpoints WebSocket reales de FastAPI.
@@ -95,5 +108,5 @@ El proyecto incluye una suite completa de pruebas unitarias, de integración y d
 - [x] **Fase 0:** Definición Arquitectónica, Refinamiento (`/grill-me`) y Setup de Plugins.
 - [x] **Sprint 1:** Modelos SQLite (`aiosqlite`), Gestor de Estado (`AppStateManager`), Configuración y Base Backend con Suite de Tests.
 - [x] **Sprint 2:** WebSockets Hub Segmentado, Ingesta de YouTube (`pytchat`), Parser de URLs y Control de Sesión.
-- [ ] **Sprint 3:** Audio Service (VAD + `faster-whisper`), Gatillo Dual, Gemini LLM, Validación Semántica y Análisis Post-Stream.
+- [x] **Sprint 3:** Audio Service (VAD RMS), Gatillo Dual, Gemini LLM (Flash + Similitud Semántica), Ventana de Validación 30s y Análisis Post-Stream.
 - [ ] **Sprint 4:** Frontend Dashboard (`/config`), VU-Meter, Widget OBS (`/widget`), Medidor de Combustible y Pruebas E2E.

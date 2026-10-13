@@ -1,8 +1,9 @@
-"""Application configuration module using Pydantic Settings."""
+"""Application configuration module using Pydantic Settings (Pydantic v2)."""
 
 from functools import lru_cache
 from typing import Literal
-from pydantic import BaseSettings, Field, validator
+from pydantic import Field, field_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class Settings(BaseSettings):
@@ -51,19 +52,22 @@ class Settings(BaseSettings):
     default_youtube_url: str = Field(default="", description="URL o Video ID inicial de YouTube")
     auto_stop_session: bool = Field(default=False, description="Autofinalizar sesión al detener transmisión")
 
-    class Config:
-        env_file = ".env"
-        env_file_encoding = "utf-8"
-        extra = "ignore"
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore"
+    )
 
-    @validator("gemini_api_key", pre=True)
+    @field_validator("gemini_api_key", mode="before")
+    @classmethod
     def clean_api_key(cls, v):
         """Limpia espacios en blanco accidentales que usuarios no técnicos suelen copiar."""
         if v is None:
             return ""
         return str(v).strip()
 
-    @validator("default_language", pre=True)
+    @field_validator("default_language", mode="before")
+    @classmethod
     def normalize_language(cls, v):
         """Normaliza códigos de idioma ingresados por el usuario."""
         if not v:

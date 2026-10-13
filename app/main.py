@@ -11,8 +11,15 @@ from app.core.logging_config import logger
 from app.core.state import AppStateManager
 from app.db.database import init_db
 from app.services.chat_service import YouTubeChatService
+from app.services.audio_service import AudioService
+from app.services.whisper_service import AcousticTranscriptionService
+from app.services.llm_service import LLMService
+from app.services.validator_service import ValidatorService
+from app.services.trigger_service import TriggerService
+from app.services.post_stream_service import PostStreamService
 from app.api.websockets import ws_manager
 from app.api.routes_stream import router as stream_router
+from app.api.routes_config import router as config_router
 
 
 @asynccontextmanager
@@ -28,16 +35,49 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     if not hasattr(app.state, "manager") or app.state.manager is None:
         app.state.manager = AppStateManager()
 
-    # 3. Inicializar servicio de chat de YouTube
+    # 3. Inicializar servicios de IA, Audio y Streaming
     if not hasattr(app.state, "chat_service") or app.state.chat_service is None:
         app.state.chat_service = YouTubeChatService(app.state.manager)
 
-    logger.info("Servicios y estado inyectados en el ciclo de vida.")
+    if not hasattr(app.state, "audio_service") or app.state.audio_service is None:
+        app.state.audio_service = AudioService(app.state.manager)
+
+    if not hasattr(app.state, "whisper_service") or app.state.whisper_service is None:
+        app.state.whisper_service = AcousticTranscriptionService()
+
+    if not hasattr(app.state, "llm_service") or app.state.llm_service is None:
+        app.state.llm_service = LLMService(settings.gemini_api_key)
+
+    if not hasattr(app.state, "validator_service") or app.state.validator_service is None:
+        app.state.validator_service = ValidatorService(
+            state_manager=app.state.manager,
+            audio_service=app.state.audio_service,
+            whisper_service=app.state.whisper_service,
+            llm_service=app.state.llm_service
+        )
+
+    if not hasattr(app.state, "trigger_service") or app.state.trigger_service is None:
+        app.state.trigger_service = TriggerService(
+            state_manager=app.state.manager,
+            llm_service=app.state.llm_service,
+            validator_service=app.state.validator_service
+        )
+
+    if not hasattr(app.state, "post_stream_service") or app.state.post_stream_service is None:
+        app.state.post_stream_service = PostStreamService(app.state.llm_service)
+
+    logger.info("Todos los servicios del asistente han sido inyectados en el ciclo de vida.")
 
     yield
 
-    # 4. Limpieza en el apagado
+    # 4. Limpieza ordenada en el apagado
     logger.info("Cerrando Realtime Streamer Helper...")
+    if hasattr(app.state, "trigger_service") and app.state.trigger_service.is_running:
+        await app.state.trigger_service.stop()
+
+    if hasattr(app.state, "audio_service") and app.state.audio_service.is_running:
+        await app.state.audio_service.stop()
+
     if hasattr(app.state, "chat_service") and app.state.chat_service.is_running:
         await app.state.chat_service.stop()
 
@@ -58,9 +98,24 @@ def create_app() -> FastAPI:
         debug=settings.debug
     )
 
-    # Inicializar estado y servicios base
+    # Inicializar estado y dependencias en la fábrica para entornos ASGI y de test
     app.state.manager = AppStateManager()
     app.state.chat_service = YouTubeChatService(app.state.manager)
+    app.state.audio_service = AudioService(app.state.manager)
+    app.state.whisper_service = AcousticTranscriptionService()
+    app.state.llm_service = LLMService(settings.gemini_api_key)
+    app.state.validator_service = ValidatorService(
+        state_manager=app.state.manager,
+        audio_service=app.state.audio_service,
+        whisper_service=app.state.whisper_service,
+        llm_service=app.state.llm_service
+    )
+    app.state.trigger_service = TriggerService(
+        state_manager=app.state.manager,
+        llm_service=app.state.llm_service,
+        validator_service=app.state.validator_service
+    )
+    app.state.post_stream_service = PostStreamService(app.state.llm_service)
 
     # Middleware CORS
     app.add_middleware(
@@ -73,6 +128,7 @@ def create_app() -> FastAPI:
 
     # Montar routers REST
     app.include_router(stream_router)
+    app.include_router(config_router)
 
     # ==========================================================================
     # Endpoints de WebSockets Segmentados
@@ -87,7 +143,6 @@ def create_app() -> FastAPI:
         await ws_manager.connect_widget(websocket)
         try:
             while True:
-                # Mantener conexión activa escuchando posibles pings del cliente
                 _ = await websocket.receive_text()
         except WebSocketDisconnect:
             await ws_manager.disconnect_widget(websocket)
@@ -103,7 +158,7 @@ def create_app() -> FastAPI:
         """
         await ws_manager.connect_dashboard(websocket)
         try:
-            # Enviar estado inicial inmediato al dashboard tras conectarse
+            # Enviar snapshot inicial del estado
             initial_state = app.state.manager.get_status_summary()
             await websocket.send_json({
                 "event": "initial_state",
@@ -112,7 +167,6 @@ def create_app() -> FastAPI:
             })
 
             while True:
-                # Escuchar comandos o pings del dashboard
                 _ = await websocket.receive_text()
         except WebSocketDisconnect:
             await ws_manager.disconnect_dashboard(websocket)
@@ -125,6 +179,7 @@ def create_app() -> FastAPI:
     async def health_check(request: Request):
         state: AppStateManager = request.app.state.manager
         chat_service: YouTubeChatService = request.app.state.chat_service
+        audio_service: AudioService = request.app.state.audio_service
         return {
             "status": "healthy",
             "version": "0.1.0",
@@ -132,6 +187,10 @@ def create_app() -> FastAPI:
             "chat": {
                 "is_running": chat_service.is_running,
                 "video_id": chat_service.video_id
+            },
+            "audio": {
+                "is_running": audio_service.is_running,
+                "is_mic_active": state.is_mic_active
             },
             "websockets": ws_manager.get_connection_counts()
         }

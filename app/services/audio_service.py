@@ -1,0 +1,219 @@
+"""Microphone audio capture service with lightweight RMS/VAD energy calculation."""
+
+import time
+import asyncio
+from typing import Optional, List, Dict, Any
+from collections import deque
+import numpy as np
+import sounddevice as sd
+
+from app.core.logging_config import logger
+from app.core.state import AppStateManager
+
+
+def get_input_devices() -> List[Dict[str, Any]]:
+    """Enumera todos los dispositivos de entrada de audio (micrófonos físicos y virtuales)."""
+    devices_list: List[Dict[str, Any]] = []
+    try:
+        devices = sd.query_devices()
+        default_input = sd.default.device[0]
+
+        for idx, dev in enumerate(devices):
+            # Filtrar solo dispositivos con al menos 1 canal de entrada
+            if dev.get("max_input_channels", 0) > 0:
+                devices_list.append({
+                    "id": idx,
+                    "name": dev.get("name", f"Dispositivo {idx}"),
+                    "channels": dev.get("max_input_channels", 1),
+                    "default_samplerate": int(dev.get("default_samplerate", 16000)),
+                    "is_default": idx == default_input
+                })
+    except Exception as exc:
+        logger.warning(f"No se pudieron enumerar los dispositivos de audio: {exc}")
+
+    return devices_list
+
+
+class AudioService:
+    """Servicio de captura de audio en streaming con VAD por energía RMS."""
+
+    def __init__(
+        self,
+        state_manager: AppStateManager,
+        ws_manager: Optional[Any] = None,
+        sample_rate: int = 16000,
+        buffer_duration_seconds: int = 30
+    ):
+        self.state = state_manager
+        self._ws_manager = ws_manager
+        self.sample_rate = sample_rate
+        self.buffer_duration_seconds = buffer_duration_seconds
+        self.noise_threshold: float = 0.015
+        self.device_id: Optional[int] = None
+
+        self._stream: Optional[sd.InputStream] = None
+        self._running: bool = False
+        self._last_ws_emit_time: float = 0.0
+
+        # Ring buffer para almacenar los últimos N segundos de audio a 16kHz
+        # Tamaño máximo: sample_rate * buffer_duration_seconds muestras
+        max_samples = sample_rate * buffer_duration_seconds
+        self._audio_buffer: deque = deque(maxlen=max_samples)
+        self._lock = asyncio.Lock()
+        self._loop: Optional[asyncio.AbstractEventLoop] = None
+
+    @property
+    def ws_manager(self):
+        if self._ws_manager is None:
+            from app.api.websockets import ws_manager
+            self._ws_manager = ws_manager
+        return self._ws_manager
+
+    @property
+    def is_running(self) -> bool:
+        return self._running and self._stream is not None and self._stream.active
+
+    def _audio_callback(self, indata: np.ndarray, frames: int, time_info: Any, status: sd.CallbackFlags) -> None:
+        """Callback ejecutado en el hilo de audio de PortAudio por cada bloque capturado."""
+        if status:
+            logger.debug(f"Estado de audio: {status}")
+
+        # Convertir a mono y aplanado
+        if indata.ndim > 1:
+            channel_data = indata[:, 0]
+        else:
+            channel_data = indata.flatten()
+
+        # Calcular energía RMS (Root Mean Square)
+        # RMS = sqrt(mean(x^2))
+        energy = float(np.sqrt(np.mean(channel_data**2))) if len(channel_data) > 0 else 0.0
+        is_speech = energy >= self.noise_threshold
+
+        # Guardar muestras en el buffer de voz
+        self._audio_buffer.extend(channel_data.tolist())
+
+        # Actualizar estado de la aplicación
+        self.state.current_audio_rms = energy
+        if is_speech:
+            self.state.last_voice_timestamp = time.monotonic()
+            if self.state.consecutive_ignored_suggestions > 0:
+                self.state.consecutive_ignored_suggestions = max(
+                    0, self.state.consecutive_ignored_suggestions - 1
+                )
+
+        # Emitir telemetría para el VU-meter del dashboard (~10 Hz para no saturar WebSockets)
+        now = time.monotonic()
+        if now - self._last_ws_emit_time >= 0.1:
+            self._last_ws_emit_time = now
+            if self.ws_manager and self._loop and not self._loop.is_closed():
+                try:
+                    asyncio.run_coroutine_threadsafe(
+                        self.ws_manager.broadcast_to_dashboards({
+                            "event": "vu_meter",
+                            "rms": round(energy, 4),
+                            "is_speech": is_speech,
+                            "threshold": self.noise_threshold
+                        }),
+                        self._loop
+                    )
+                except Exception:
+                    pass
+
+    async def start(
+        self,
+        device_id: Optional[int | str] = None,
+        threshold: Optional[float] = None
+    ) -> Dict[str, Any]:
+        """Inicia la captura de audio en segundo plano."""
+        if threshold is not None:
+            self.noise_threshold = max(0.001, min(1.0, threshold))
+
+        # Resolver dispositivo
+        resolved_device: Optional[int] = None
+        if device_id is not None and str(device_id).strip() != "":
+            try:
+                resolved_device = int(device_id)
+            except ValueError:
+                resolved_device = None
+
+        self.device_id = resolved_device
+
+        try:
+            self._loop = asyncio.get_running_loop()
+        except RuntimeError:
+            self._loop = None
+
+        try:
+            if self.is_running:
+                await self.stop()
+
+            # Abrir stream con sounddevice (16kHz, mono, float32)
+            self._stream = sd.InputStream(
+                device=self.device_id,
+                channels=1,
+                samplerate=self.sample_rate,
+                dtype="float32",
+                blocksize=1600,  # ~100ms de audio por bloque
+                callback=self._audio_callback
+            )
+            self._stream.start()
+            self._running = True
+            self.state.is_mic_active = True
+
+            logger.info(
+                f"AudioService iniciado (Dispositivo: {self.device_id or 'Default'}, "
+                f"Umbral RMS: {self.noise_threshold})"
+            )
+
+            return {
+                "success": True,
+                "message": "Micrófono conectado y capturando audio.",
+                "device_id": self.device_id,
+                "threshold": self.noise_threshold
+            }
+
+        except Exception as exc:
+            logger.error(f"Error al iniciar captura de micrófono: {exc}")
+            self._running = False
+            self.state.is_mic_active = False
+            return {
+                "success": False,
+                "message": f"No se pudo conectar el micrófono: {str(exc)}",
+                "device_id": self.device_id,
+                "threshold": self.noise_threshold
+            }
+
+    async def stop(self) -> Dict[str, Any]:
+        """Detiene la captura de audio y limpia el stream."""
+        self._running = False
+        if self._stream:
+            try:
+                self._stream.stop()
+                self._stream.close()
+            except Exception as e:
+                logger.debug(f"Error al cerrar stream de audio: {e}")
+            self._stream = None
+
+        self._loop = None
+        self.state.is_mic_active = False
+        self.state.current_audio_rms = 0.0
+        logger.info("AudioService detenido.")
+
+        return {"success": True, "message": "Captura de micrófono detenida."}
+
+    def get_buffered_audio(self, duration_seconds: Optional[int] = None) -> np.ndarray:
+        """Retorna el audio acumulado en el buffer como un arreglo numpy 1D float32 a 16kHz."""
+        if not self._audio_buffer:
+            return np.zeros(0, dtype=np.float32)
+
+        data = np.array(list(self._audio_buffer), dtype=np.float32)
+        if duration_seconds is not None:
+            samples_requested = duration_seconds * self.sample_rate
+            if len(data) > samples_requested:
+                data = data[-samples_requested:]
+
+        return data
+
+    def clear_buffer(self) -> None:
+        """Limpia el buffer de audio acumulado."""
+        self._audio_buffer.clear()

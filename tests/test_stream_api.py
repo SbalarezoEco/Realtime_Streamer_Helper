@@ -2,16 +2,18 @@
 
 import os
 import pytest
+import asyncio
 from httpx import AsyncClient, ASGITransport
 from unittest.mock import patch, MagicMock
 from app.main import create_app
 from app.core.config import get_settings
+from app.db.database import init_db
 
 TEST_STREAM_DB = "test_stream_api.db"
 
 
 @pytest.fixture(autouse=True)
-def override_db():
+def setup_teardown_db():
     settings = get_settings()
     orig = settings.database_path
     settings.database_path = TEST_STREAM_DB
@@ -27,6 +29,7 @@ def override_db():
 @pytest.mark.asyncio
 async def test_api_session_lifecycle_flow():
     """Valida los endpoints para iniciar y finalizar sesión de transmisión."""
+    await init_db(TEST_STREAM_DB)
     app = create_app()
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as client:
