@@ -304,3 +304,19 @@ async def get_session_metrics(
                 "tasa_aceptacion_pct": tasa,
                 "promedio_similitud": round(float(row["promedio_similitud"]), 3)
             }
+
+
+async def get_latest_session_id(db_path: str | None = None) -> Optional[str]:
+    """Obtiene el ID de la sesión más reciente registrada en la base de datos."""
+    sql = """
+    SELECT sesion_id FROM (
+        SELECT sesion_id, id FROM Registro_Sugerencias_LLM
+        UNION ALL
+        SELECT sesion_id, id FROM Log_Chat
+    ) ORDER BY id DESC LIMIT 1;
+    """
+    async with get_db_connection(db_path) as db:
+        async with db.execute(sql) as cursor:
+            row = await cursor.fetchone()
+            return row["sesion_id"] if row else None
+

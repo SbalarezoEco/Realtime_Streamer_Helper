@@ -68,6 +68,18 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     if not hasattr(app.state, "post_stream_service") or app.state.post_stream_service is None:
         app.state.post_stream_service = PostStreamService(app.state.llm_service)
 
+    # 4. Cargar mensajes recientes de la última sesión registrada en la ventana deslizante
+    try:
+        from app.db.crud import get_latest_session_id, get_recent_chat_messages
+        latest_id = await get_latest_session_id(settings.database_path)
+        if latest_id:
+            recent_msgs = await get_recent_chat_messages(latest_id, limit=15, db_path=settings.database_path)
+            for m in recent_msgs:
+                await app.state.manager.add_chat_message(m.autor, m.texto)
+            logger.info(f"Cargados {len(recent_msgs)} mensajes de la sesión '{latest_id}'.")
+    except Exception as seed_err:
+        logger.debug(f"No se pudieron precargar mensajes recientes: {seed_err}")
+
     logger.info("Todos los servicios del asistente han sido inyectados en el ciclo de vida.")
 
     yield
@@ -185,7 +197,8 @@ def create_app() -> FastAPI:
             await websocket.send_json({
                 "event": "initial_state",
                 "state": initial_state,
-                "video_id": app.state.manager.youtube_video_id
+                "video_id": app.state.manager.youtube_video_id,
+                "recent_messages": app.state.manager.get_sliding_window()
             })
 
             while True:

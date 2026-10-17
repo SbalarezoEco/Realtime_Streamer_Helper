@@ -95,6 +95,10 @@ class AppStateManager:
         async with self._lock:
             return list(self._chat_window)
 
+    def get_sliding_window(self) -> List[Dict[str, Any]]:
+        """Retorna una copia inmediata de la ventana deslizante de chat."""
+        return list(self._chat_window)
+
     async def update_audio_level(self, rms: float, is_speech: bool) -> None:
         """Actualiza el nivel de audio RMS y el temporizador de voz si hubo habla."""
         self.current_audio_rms = rms

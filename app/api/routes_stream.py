@@ -1,5 +1,6 @@
 """Stream, chat, audio and session control API routes."""
 
+import time
 from typing import Optional
 from pydantic import BaseModel, Field
 from fastapi import APIRouter, Request, HTTPException
@@ -10,7 +11,7 @@ from app.services.audio_service import AudioService
 from app.services.trigger_service import TriggerService
 from app.services.post_stream_service import PostStreamService
 from app.api.websockets import ws_manager
-from app.db.crud import get_user_config
+from app.db.crud import get_user_config, get_latest_session_id, save_chat_message
 from app.core.logging_config import logger
 
 router = APIRouter(prefix="/api/stream", tags=["Stream & Chat"])
@@ -51,6 +52,16 @@ class StartAudioRequest(BaseModel):
 
 class AnalyzeSessionRequest(BaseModel):
     session_id: Optional[str] = Field(None, description="ID de sesión a analizar (por defecto la activa o última)")
+
+
+class SimulateChatPayload(BaseModel):
+    author: Optional[str] = Field(default="Viewer_Demo", description="Nombre del autor simulado")
+    text: Optional[str] = Field(default="¡Hola streamer! Buen directo.", description="Mensaje simulado")
+
+
+class SimulateAudioPayload(BaseModel):
+    rms: Optional[float] = Field(default=0.045, ge=0.0, le=1.0, description="Nivel RMS simulado")
+    is_speech: Optional[bool] = Field(default=True, description="Indicador si se considera voz activa")
 
 
 # ==============================================================================
@@ -240,9 +251,12 @@ async def analyze_session(payload: AnalyzeSessionRequest, request: Request):
     target_id = payload.session_id or state.session_id
 
     if not target_id:
+        target_id = await get_latest_session_id()
+
+    if not target_id:
         raise HTTPException(
             status_code=400,
-            detail="No se encontró un ID de sesión para analizar. Inicia o selecciona una sesión."
+            detail="No se encontró ninguna sesión para analizar. Inicia o finaliza una sesión primero."
         )
 
     post_stream_service: PostStreamService = request.app.state.post_stream_service
@@ -283,3 +297,67 @@ async def test_obs_widget(payload: TestWidgetRequest):
         "message": "Sugerencia de prueba enviada a OBS Studio.",
         "event": test_event
     }
+
+
+# ==============================================================================
+# Endpoints de Demostración en Vivo (Para grabaciones de video y pruebas interactivas)
+# ==============================================================================
+
+@router.post("/demo/simulate-chat")
+async def demo_simulate_chat(payload: SimulateChatPayload, request: Request):
+    """Simula un mensaje de chat entrante en tiempo real hacia el panel web."""
+    state: AppStateManager = request.app.state.manager
+    author = payload.author or "Espectador_Demo"
+    text = payload.text or "¡Hola streamer! Buen directo."
+
+    await state.add_chat_message(author, text)
+
+    if state.is_session_active and state.session_id:
+        try:
+            await save_chat_message(
+                sesion_id=state.session_id,
+                autor=author,
+                texto=text
+            )
+        except Exception as err:
+            logger.debug(f"Error al persistir chat simulado: {err}")
+
+    await ws_manager.broadcast_to_dashboards({
+        "event": "chat_message",
+        "author": author,
+        "text": text,
+        "viewers": state.concurrent_viewers or 18,
+        "timestamp": "Ahora"
+    })
+
+    return {
+        "success": True,
+        "author": author,
+        "text": text
+    }
+
+
+@router.post("/demo/simulate-audio")
+async def demo_simulate_audio(payload: SimulateAudioPayload, request: Request):
+    """Simula una variación en el nivel RMS del micrófono para animar el VU-meter."""
+    state: AppStateManager = request.app.state.manager
+    rms = payload.rms if payload.rms is not None else 0.045
+    is_speech = payload.is_speech if payload.is_speech is not None else True
+
+    state.current_audio_rms = rms
+    if is_speech:
+        state.last_voice_timestamp = time.monotonic()
+
+    await ws_manager.broadcast_to_dashboards({
+        "event": "vu_meter",
+        "rms": round(rms, 4),
+        "is_speech": is_speech,
+        "threshold": 0.018
+    })
+
+    return {
+        "success": True,
+        "rms": rms,
+        "is_speech": is_speech
+    }
+

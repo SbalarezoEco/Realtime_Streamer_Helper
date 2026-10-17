@@ -70,7 +70,8 @@ El proyecto incluye una suite completa de pruebas unitarias, de integración, de
 # Ejecutar todas las pruebas con pytest
 .\.venv\Scripts\pytest -v tests
 ```
-- **47 pruebas automatizadas (100% aprobadas):**
+- **49 pruebas automatizadas (100% aprobadas):**
+  - `tests/test_demo_endpoints.py`: Endpoints de simulación interactiva para grabación de video (chat y pulso de voz).
   - `tests/test_e2e_user_journey.py`: Simulación integral de la experiencia del streamer (configuración, medidor de combustible, directo, chat, sugerencia, detención y reporte analítico post-stream).
   - `tests/test_frontend_ui.py`: Entrega de páginas HTML5 (`/config`, `/widget`, `/`), validación estricta de CSS para OBS (fondo transparente y alto contraste) y scripts de WebSockets.
   - `tests/test_audio_service.py`: Detección de energía RMS, buffer circular de audio, arranque/parada y enumeración de dispositivos físicos.
@@ -88,6 +89,32 @@ El proyecto incluye una suite completa de pruebas unitarias, de integración, de
   - `tests/test_state_manager.py`: Ciclo de vida de sesión, ventana deslizante, lógica del Gatillo Dual y Smart Backoff.
   - `tests/test_integration_flow.py`: Verificación del endpoint de salud y ciclo de vida de FastAPI.
   - `tests/test_user_resilience.py`: Soporte para emojis, caracteres especiales en chat y tolerancia a fallos en campos extra.
+
+---
+
+## 🎬 Datos de Prueba y Herramientas para Grabación de Video
+
+Para facilitar grabaciones de demostración, pruebas offline o creación de videos explicativos del producto sin necesidad de tener un directo de YouTube activo ni un micrófono conectado:
+
+1. **Poblar la base de datos con datos de prueba realistas:**
+   ```powershell
+   .\.venv\Scripts\python scripts/seed_demo_data.py
+   ```
+   *Crea una sesión histórica completa con 14 mensajes reales de chat, métricas y 4 sugerencias previas analizadas.*
+
+2. **Simulador Interactivo por Terminal (opcional):**
+   ```powershell
+   .\.venv\Scripts\python scripts/simulate_live_stream.py
+   ```
+   *Permite emitir mensajes de chat aleatorios, simular actividad de voz en el VU-meter o lanzar sugerencias animadas al widget de OBS mientras grabas.*
+
+3. **Controles de Demostración en el Dashboard (`/config`):**
+   En la parte inferior del panel se encuentra la tarjeta **"Herramientas de Demostración en Vivo"**:
+   - **Simular Mensaje de Chat:** Inyecta mensajes al visor en tiempo real.
+   - **Simular Pulso de Voz:** Activa el VU-meter y el indicador de habla.
+   - **Enviar Sugerencia a OBS:** Lanza un pop-up con sonido durante 15s en OBS.
+   - **Auto-Simulación Dinámica:** Alterna un bucle continuo de actividad para que las interfaces se vean vivas mientras hablas a cámara.
+   - **Analizar Sesión Post-Stream:** Genera instantáneamente el reporte ejecutivo con métricas visuales y Markdown descargable.
 
 ---
 
@@ -128,3 +155,4 @@ El proyecto incluye una suite completa de pruebas unitarias, de integración, de
 - [x] **Sprint 2:** WebSockets Hub Segmentado, Ingesta de YouTube (`pytchat`), Parser de URLs y Control de Sesión.
 - [x] **Sprint 3:** Audio Service (VAD RMS), Gatillo Dual, Gemini LLM (Flash + Similitud Semántica), Ventana de Validación 30s y Análisis Post-Stream.
 - [x] **Sprint 4:** Frontend Dashboard (`/config`), VU-Meter, Widget OBS (`/widget`), Medidor de Combustible y Suite de Pruebas E2E.
+- [x] **Demo & Video Assets:** Semillas de datos realistas, simulador en vivo y herramientas interactivas para grabación de pantalla.

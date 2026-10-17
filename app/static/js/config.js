@@ -270,6 +270,13 @@
             if (st.is_chat_connected) {
                 setChatConnectedState(true, data.video_id, st.sliding_window_size);
             }
+            // Precargar mensajes históricos/demo en el chat si existen
+            if (data.recent_messages && data.recent_messages.length > 0 && chatBox) {
+                chatBox.innerHTML = '';
+                data.recent_messages.forEach(msg => {
+                    appendChatMessage(msg.autor, msg.texto);
+                });
+            }
             return;
         }
 
@@ -679,6 +686,133 @@
             a.click();
             URL.revokeObjectURL(url);
             showToast('Reporte descargado', 'success');
+        });
+    }
+
+    // =========================================================================
+    // Herramientas de Demostración en Vivo (Para Grabación de Video)
+    // =========================================================================
+    const btnDemoChat = document.getElementById('btn-demo-chat');
+    const btnDemoVoice = document.getElementById('btn-demo-voice');
+    const btnDemoObs = document.getElementById('btn-demo-obs');
+    const btnDemoLoop = document.getElementById('btn-demo-loop');
+
+    let demoLoopInterval = null;
+
+    const DEMO_COMMENTS_POOL = [
+        { author: "Valkyria_88", text: "¡Esa jugada estuvo épica! Casi no la cuentas jajaja 🔥" },
+        { author: "PixelCat", text: "¿Vas a subir de nivel el arco o la espada primero?" },
+        { author: "Dev_Lucas", text: "Qué fluida va la transmisión a 60 fps hoy 👍" },
+        { author: "NekoChan_", text: "¡Hola a todos en el chat! Saludos desde Colombia 💖" },
+        { author: "SpeedyGonzales", text: "Cuidado con la trampa en la esquina derecha ⚠️" },
+        { author: "ShadowGamer", text: "¡Vamos con todo por el récord de hoy!" },
+        { author: "Elena_Stream", text: "¿Mañana habrá directo a la misma hora?" },
+        { author: "Carlos_R", text: "El combo pesado hace el doble de daño crítico" },
+        { author: "GamerPro_99", text: "GG esa batalla, qué reflejos tienes" }
+    ];
+
+    const DEMO_OBS_SUGGESTIONS = [
+        { texto: "¿En el chat alguno ya probó la nueva build o recomiendan la clásica?", tipo: "rompehielos" },
+        { texto: "Pensando en voz alta: deberíamos farmear minerales antes de enfrentar al boss de la colina.", tipo: "ancla_narrativa" },
+        { texto: "Trivia rápida: ¿recuerdan en qué zona encontramos el mapa secreto?", tipo: "trivia" },
+        { texto: "¿Cuál ha sido su momento favorito del directo de hoy? Los leo en el chat.", tipo: "rompehielos" }
+    ];
+
+    let commentIndex = 0;
+    let suggestionIndex = 0;
+
+    // 1. Simular mensaje de chat
+    if (btnDemoChat) {
+        btnDemoChat.addEventListener('click', async () => {
+            const comment = DEMO_COMMENTS_POOL[commentIndex % DEMO_COMMENTS_POOL.length];
+            commentIndex++;
+            try {
+                await fetch('/api/stream/demo/simulate-chat', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(comment)
+                });
+            } catch (e) {
+                console.warn('Error al simular chat:', e);
+            }
+        });
+    }
+
+    // 2. Simular pulso de voz en el VU-Meter
+    if (btnDemoVoice) {
+        btnDemoVoice.addEventListener('click', async () => {
+            const pulseLevels = [0.035, 0.058, 0.042, 0.026, 0.005];
+            pulseLevels.forEach((level, idx) => {
+                setTimeout(async () => {
+                    try {
+                        await fetch('/api/stream/demo/simulate-audio', {
+                            method: 'POST',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify({
+                                rms: level,
+                                is_speech: level >= 0.018
+                            })
+                        });
+                    } catch (e) {}
+                }, idx * 120);
+            });
+        });
+    }
+
+    // 3. Simular sugerencia a OBS Studio
+    if (btnDemoObs) {
+        btnDemoObs.addEventListener('click', async () => {
+            const sug = DEMO_OBS_SUGGESTIONS[suggestionIndex % DEMO_OBS_SUGGESTIONS.length];
+            suggestionIndex++;
+            try {
+                await fetch('/api/stream/widget/test', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        texto: sug.texto,
+                        tipo: sug.tipo,
+                        timeout: 15
+                    })
+                });
+                showToast(`Sugerencia enviada a OBS: ${sug.texto.slice(0, 35)}...`, 'info');
+            } catch (e) {
+                showToast('Error al enviar sugerencia a OBS', 'error');
+            }
+        });
+    }
+
+    // 4. Auto-simulación en bucle continuo
+    if (btnDemoLoop) {
+        btnDemoLoop.addEventListener('click', () => {
+            if (demoLoopInterval) {
+                clearInterval(demoLoopInterval);
+                demoLoopInterval = null;
+                btnDemoLoop.className = 'btn btn-primary';
+                btnDemoLoop.textContent = '▶ Iniciar Auto-Simulación Dinámica';
+                showToast('Auto-simulación detenida', 'info');
+            } else {
+                btnDemoLoop.className = 'btn btn-danger';
+                btnDemoLoop.textContent = '⏸ Detener Auto-Simulación';
+                showToast('Auto-simulación iniciada. ¡Listo para grabar tu video!', 'success');
+
+                // Disparo inicial
+                if (btnDemoChat) btnDemoChat.click();
+                if (btnDemoVoice) setTimeout(() => btnDemoVoice.click(), 400);
+
+                let step = 0;
+                demoLoopInterval = setInterval(() => {
+                    step++;
+                    if (step % 2 === 0 && btnDemoChat) {
+                        btnDemoChat.click();
+                    }
+                    if (step % 3 === 0 && btnDemoVoice) {
+                        btnDemoVoice.click();
+                    }
+                    if (step % 8 === 0 && btnDemoObs) {
+                        btnDemoObs.click();
+                    }
+                }, 2500);
+            }
         });
     }
 
