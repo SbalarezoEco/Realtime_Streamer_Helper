@@ -34,6 +34,10 @@ async def get_user_config(db_path: str | None = None) -> UserConfigModel:
                 # Si por alguna anomalía no existe, retornar valores por defecto
                 return UserConfigModel()
 
+            categoria = "gaming_general"
+            if "categoria_stream" in row.keys() and row["categoria_stream"]:
+                categoria = row["categoria_stream"]
+
             return UserConfigModel(
                 id=row["id"],
                 api_key=row["api_key"] or "",
@@ -47,6 +51,7 @@ async def get_user_config(db_path: str | None = None) -> UserConfigModel:
                 idioma=row["idioma"] or "es",
                 auto_finalizar_stream=bool(row["auto_finalizar_stream"]),
                 sonido_notificacion=bool(row["sonido_notificacion"]),
+                categoria_stream=categoria,
                 updated_at=row["updated_at"]
             )
 
@@ -59,7 +64,8 @@ async def update_user_config(
     allowed_fields = {
         "api_key", "tiempo_inactividad_chat", "tiempo_inactividad_voz",
         "modelo_llm", "modo_audio", "audio_device_id", "umbral_ruido",
-        "cooldown_segundos", "idioma", "auto_finalizar_stream", "sonido_notificacion"
+        "cooldown_segundos", "idioma", "auto_finalizar_stream", "sonido_notificacion",
+        "categoria_stream"
     }
     filtered_updates = {k: v for k, v in updates.items() if k in allowed_fields}
 
@@ -319,4 +325,93 @@ async def get_latest_session_id(db_path: str | None = None) -> Optional[str]:
         async with db.execute(sql) as cursor:
             row = await cursor.fetchone()
             return row["sesion_id"] if row else None
+
+
+# ==============================================================================
+# Operaciones CRUD para el Banco y Caché Local de Sugerencias (Salvaguarda Offline)
+# ==============================================================================
+
+async def save_cached_suggestions(
+    items: List[Dict[str, str]],
+    db_path: str | None = None
+) -> int:
+    """Guarda un lote de sugerencias en la caché local SQLite evitando duplicados."""
+    if not items:
+        return 0
+    sql = """
+    INSERT OR IGNORE INTO Sugerencias_Cache_Local (
+        categoria, tipo_sugerencia, texto, fuente
+    ) VALUES (?, ?, ?, ?);
+    """
+    params = [
+        (
+            item.get("categoria", "gaming_general"),
+            item.get("tipo_sugerencia", "ancla_narrativa"),
+            item.get("texto", "").strip(),
+            item.get("fuente", "gemini_batch")
+        )
+        for item in items if item.get("texto", "").strip()
+    ]
+    async with get_db_connection(db_path) as db:
+        await db.executemany(sql, params)
+        await db.commit()
+        return len(params)
+
+
+async def get_next_cached_suggestion(
+    categoria: str,
+    tipo_sugerencia: str,
+    exclude_texts: Optional[List[str]] = None,
+    db_path: str | None = None
+) -> Optional[str]:
+    """Obtiene una sugerencia de la caché local priorizando las menos utilizadas."""
+    excludes = exclude_texts or []
+    placeholders = ",".join("?" for _ in excludes) if excludes else ""
+    not_in_clause = f"AND texto NOT IN ({placeholders})" if placeholders else ""
+
+    sql = f"""
+    SELECT texto FROM Sugerencias_Cache_Local
+    WHERE (categoria = ? OR categoria = 'gaming_general')
+      AND tipo_sugerencia = ?
+      {not_in_clause}
+    ORDER BY veces_usada ASC, RANDOM()
+    LIMIT 1;
+    """
+    params: list = [categoria, tipo_sugerencia]
+    if excludes:
+        params.extend(excludes)
+
+    async with get_db_connection(db_path) as db:
+        async with db.execute(sql, tuple(params)) as cursor:
+            row = await cursor.fetchone()
+            if row:
+                return row["texto"]
+
+    # Si se excluyeron todas o no hubo coincidencia, intentar sin exclusión
+    fallback_sql = """
+    SELECT texto FROM Sugerencias_Cache_Local
+    WHERE tipo_sugerencia = ?
+    ORDER BY veces_usada ASC, RANDOM()
+    LIMIT 1;
+    """
+    async with get_db_connection(db_path) as db:
+        async with db.execute(fallback_sql, (tipo_sugerencia,)) as cursor:
+            row = await cursor.fetchone()
+            return row["texto"] if row else None
+
+
+async def record_cached_suggestion_used(
+    texto: str,
+    db_path: str | None = None
+) -> None:
+    """Incrementa el contador de uso y actualiza el timestamp de una sugerencia en caché."""
+    sql = """
+    UPDATE Sugerencias_Cache_Local
+    SET veces_usada = veces_usada + 1,
+        ultimo_uso = CURRENT_TIMESTAMP
+    WHERE texto = ?;
+    """
+    async with get_db_connection(db_path) as db:
+        await db.execute(sql, (texto,))
+        await db.commit()
 

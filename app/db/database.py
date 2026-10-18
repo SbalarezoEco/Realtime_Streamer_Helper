@@ -48,6 +48,13 @@ async def init_db(db_path: str | None = None) -> None:
             await db.execute(statement)
         await db.commit()
 
+        # Migración suave para columnas nuevas en tablas preexistentes
+        try:
+            await db.execute("ALTER TABLE Configuracion_Usuario ADD COLUMN categoria_stream TEXT DEFAULT 'gaming_general';")
+            await db.commit()
+        except Exception:
+            pass  # Columna ya existente
+
         # Comprobar si ya existe una configuración de usuario
         async with db.execute("SELECT COUNT(*) AS total FROM Configuracion_Usuario") as cursor:
             row = await cursor.fetchone()
@@ -81,5 +88,32 @@ async def init_db(db_path: str | None = None) -> None:
             )
             await db.commit()
             logger.info("Registro de configuración inicial creado exitosamente.")
+
+        # Inicializar el Banco Semilla Offline en la tabla de caché si está vacía
+        async with db.execute("SELECT COUNT(*) AS total FROM Sugerencias_Cache_Local") as cursor:
+            cache_row = await cursor.fetchone()
+            cache_count = cache_row["total"] if cache_row else 0
+
+        if cache_count == 0:
+            try:
+                from app.core.seed_bank import SEED_BANK
+                seed_entries = []
+                for category, types_dict in SEED_BANK.items():
+                    for tipo, texts in types_dict.items():
+                        for text in texts:
+                            seed_entries.append((category, tipo, text, "semilla"))
+
+                await db.executemany(
+                    """
+                    INSERT OR IGNORE INTO Sugerencias_Cache_Local 
+                    (categoria, tipo_sugerencia, texto, fuente) 
+                    VALUES (?, ?, ?, ?);
+                    """,
+                    seed_entries
+                )
+                await db.commit()
+                logger.info(f"Banco Semilla Offline inicializado con {len(seed_entries)} sugerencias locales.")
+            except Exception as seed_err:
+                logger.warning(f"No se pudo sembrar el banco local: {seed_err}")
 
     logger.info("Base de datos SQLite inicializada y lista.")

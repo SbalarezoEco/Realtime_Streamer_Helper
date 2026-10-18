@@ -52,6 +52,7 @@
     const cooldownSlider = document.getElementById('cooldown-slider');
     const cooldownVal = document.getElementById('cooldown-val');
     const languageSelect = document.getElementById('language-select');
+    const categorySelect = document.getElementById('category-select');
     const chimeCheckbox = document.getElementById('chime-checkbox');
     const btnSaveConfig = document.getElementById('btn-save-config');
 
@@ -93,7 +94,7 @@
     }
 
     /**
-     * Actualiza la interfaz del medidor de combustible
+     * Actualiza la interfaz del medidor de combustible y salvaguarda
      */
     async function refreshFuelMeter() {
         try {
@@ -106,13 +107,28 @@
             }
 
             if (fuelBarFill) {
-                // Si tiene más de 12 horas, 100% de la barra
                 const pct = Math.min(100, Math.max(10, (data.horas_asistencia_diaria_estimadas / 24) * 100));
                 fuelBarFill.style.width = `${pct}%`;
             }
 
             if (fuelQuotaDetails) {
-                fuelQuotaDetails.textContent = `Intervalo mínimo: ${data.intervalo_minimo_entre_sugerencias_segundos}s | Cuota libre: ${data.limite_peticiones_diarias_rpd} peticiones/día`;
+                fuelQuotaDetails.textContent = `Intervalo mínimo: ${data.intervalo_minimo_entre_sugerencias_segundos}s | Cuota libre: ${data.limite_diario_solicitudes} peticiones/día`;
+            }
+
+            const safeguardText = document.getElementById('safeguard-status-text');
+            const bufferBadge = document.getElementById('buffer-count-badge');
+
+            if (safeguardText && data.modo_salvaguarda) {
+                safeguardText.textContent = data.modo_salvaguarda;
+                if (data.quota_exhausted || data.circuit_breaker_status === 'OPEN') {
+                    safeguardText.style.color = '#F59E0B';
+                } else {
+                    safeguardText.style.color = '#38BDF8';
+                }
+            }
+
+            if (bufferBadge && data.buffer_counts) {
+                bufferBadge.textContent = `Búfer: ${data.buffer_counts.ancla_narrativa || 0} anclas / ${data.buffer_counts.rompehielos || 0} rompehielos`;
             }
         } catch (e) {
             console.warn('Error al obtener datos del medidor de combustible:', e);
@@ -181,6 +197,7 @@
             }
 
             if (languageSelect) languageSelect.value = cfg.idioma || 'es';
+            if (categorySelect && cfg.categoria_stream) categorySelect.value = cfg.categoria_stream;
             if (chimeCheckbox) chimeCheckbox.checked = cfg.sonido_notificacion;
 
             // Estado de la API Key
@@ -542,6 +559,7 @@
                 umbral_ruido: parseFloat(noiseSlider.value),
                 audio_device_id: audioDeviceSelect.value || null,
                 idioma: languageSelect.value,
+                categoria_stream: categorySelect ? categorySelect.value : 'gaming_general',
                 sonido_notificacion: chimeCheckbox.checked
             };
 

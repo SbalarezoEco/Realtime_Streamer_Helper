@@ -136,61 +136,129 @@ class LLMService:
             }
 
         except Exception as exc:
-            logger.error(f"Error al llamar a Gemini Flash: {exc}")
-            fallback_text = (
-                "Cuéntale al stream qué opinas de este nivel o comparte qué juego planeas probar después."
-                if is_solo else
-                "Pregunta al chat qué decisión tomarían ellos en tu situación actual."
-            )
+            err_msg = str(exc)
+            logger.error(f"Error al llamar a Gemini Flash: {err_msg}")
+            is_429 = "429" in err_msg or "ResourceExhausted" in err_msg or "quota" in err_msg.lower()
+
+            from app.core.seed_bank import get_random_seed_suggestion
+            fallback_text = get_random_seed_suggestion("gaming_general", is_solo=is_solo)
+
             return {
                 "texto": fallback_text,
                 "tipo": suggestion_type,
                 "tokens_usados": 0,
-                "espectadores": viewers
+                "espectadores": viewers,
+                "error": err_msg,
+                "is_429": is_429
             }
 
-    async def compute_similarity(self, text1: str, text2: str) -> float:
-        """Calcula la similitud semántica coseno entre dos textos.
+    async def generate_suggestion_batch(
+        self,
+        category: str = "gaming_general",
+        stream_title: str = "",
+        language: str = "es"
+    ) -> Dict[str, Any]:
+        """Genera un lote completo de anclas narrativas y rompehielos (Batch Prompting).
         
-        Utiliza Google Gemini Embeddings (text-embedding-004) si la clave está disponible,
-        o SequenceMatcher local si no hay conexión o no hay API Key.
+        Permite obtener 10-14 sugerencias de alta calidad con exactamente 1 llamada (1 RPD).
         """
-        t1 = text1.strip()
-        t2 = text2.strip()
+        if not self._client:
+            logger.info("Sin API Key activa para lote Gemini. Devolviendo lote vacío para uso de banco semilla.")
+            return {"anclas": [], "rompehielos": [], "error": "No API Key", "is_429": False}
+
+        prompt = f"""Genera un conjunto de sugerencias de conversación para un streamer en vivo.
+Contexto:
+- Categoría / Tipo de contenido: {category}
+- Título del stream o juego: {stream_title or 'Transmisión en vivo'}
+- Idioma: {"Español" if language.startswith("es") else "English"}
+
+Requisitos:
+1. "anclas": 5 anclas narrativas breves (1-2 oraciones) para cuando el streamer está solo o con 0-1 espectadores (pensar en voz alta, estrategias, reflexiones personales, SIN preguntas al chat).
+2. "rompehielos": 5 preguntas o trivias interactivas (1-2 oraciones) para cuando hay 2 o más espectadores y se desea reactivar el chat.
+
+Responde ÚNICAMENTE con un objeto JSON válido con esta estructura exacta:
+{{
+  "anclas": ["...", "...", "...", "...", "..."],
+  "rompehielos": ["...", "...", "...", "...", "..."]
+}}
+"""
+        try:
+            response = await asyncio.to_thread(
+                self._client.models.generate_content,
+                model="gemini-2.5-flash",
+                contents=prompt,
+                config=types.GenerateContentConfig(
+                    temperature=0.7,
+                    max_output_tokens=600,
+                    response_mime_type="application/json"
+                )
+            )
+            raw_text = response.text.strip() if response and response.text else "{}"
+            if raw_text.startswith("```"):
+                lines = raw_text.splitlines()
+                if lines[0].startswith("```"):
+                    lines = lines[1:]
+                if lines and lines[-1].startswith("```"):
+                    lines = lines[:-1]
+                raw_text = "\n".join(lines).strip()
+
+            import json
+            data = json.loads(raw_text)
+            anclas = [str(x).strip() for x in data.get("anclas", []) if str(x).strip()]
+            rompehielos = [str(x).strip() for x in data.get("rompehielos", []) if str(x).strip()]
+            logger.info(f"Lote Gemini generado con éxito: {len(anclas)} anclas, {len(rompehielos)} rompehielos.")
+            return {"anclas": anclas, "rompehielos": rompehielos, "is_429": False}
+        except Exception as exc:
+            err_msg = str(exc)
+            logger.error(f"Error al generar lote con Gemini Flash: {err_msg}")
+            is_429 = "429" in err_msg or "ResourceExhausted" in err_msg or "quota" in err_msg.lower()
+            return {"anclas": [], "rompehielos": [], "error": err_msg, "is_429": is_429}
+
+    async def compute_similarity(self, text1: str, text2: str) -> float:
+        """Calcula la similitud semántica y léxica de manera 100% local y determinista.
+        
+        No realiza llamadas de red ni consume cuota de API, garantizando 0 RPD en validación.
+        Combina correspondencia difusa de secuencias (Gestalt), solapamiento de tokens (Jaccard)
+        y coeficientes de n-gramas de caracteres.
+        """
+        t1 = text1.strip().lower()
+        t2 = text2.strip().lower()
 
         if not t1 or not t2:
             return 0.0
 
-        if self._client:
-            try:
-                response = await asyncio.to_thread(
-                    self._client.models.embed_content,
-                    model="text-embedding-004",
-                    contents=[t1, t2]
-                )
+        if t1 == t2:
+            return 1.0
 
-                if response and hasattr(response, "embeddings") and len(response.embeddings) >= 2:
-                    v1 = response.embeddings[0].values
-                    v2 = response.embeddings[1].values
-
-                    dot_product = sum(a * b for a, b in zip(v1, v2))
-                    norm1 = math.sqrt(sum(a * a for a in v1))
-                    norm2 = math.sqrt(sum(b * b for b in v2))
-
-                    if norm1 > 0 and norm2 > 0:
-                        score = dot_product / (norm1 * norm2)
-                        return max(0.0, min(1.0, float(score)))
-
-            except Exception as exc:
-                logger.warning(f"Error en Gemini Embeddings ({exc}), utilizando comparador local de contingencia.")
-
-        # Algoritmo de contingencia local basado en correspondencia de secuencias y solapamiento
-        matcher = SequenceMatcher(None, t1.lower(), t2.lower())
+        # 1. Correspondencia difusa de secuencias (SequenceMatcher)
+        matcher = SequenceMatcher(None, t1, t2)
         ratio = matcher.ratio()
 
-        words1 = set(t1.lower().split())
-        words2 = set(t2.lower().split())
-        overlap = len(words1 & words2) / max(len(words1), 1)
+        # 2. Solapamiento de palabras clave (Jaccard token overlap)
+        stopwords = {
+            "el", "la", "los", "las", "un", "una", "unos", "unas", "de", "del", "a",
+            "en", "para", "por", "con", "que", "qué", "y", "o", "u", "al", "se", "es",
+            "si", "no", "te", "me", "tu", "su", "mi", "the", "a", "an", "in", "on", "to"
+        }
+        tokens1 = {w for w in t1.split() if len(w) > 2 and w not in stopwords}
+        tokens2 = {w for w in t2.split() if len(w) > 2 and w not in stopwords}
 
-        final_score = max(ratio, overlap)
-        return round(float(final_score), 3)
+        token_overlap = 0.0
+        if tokens1 and tokens2:
+            intersection = len(tokens1 & tokens2)
+            token_overlap = intersection / min(len(tokens1), len(tokens2))
+
+        # 3. Similitud por 3-gramas de caracteres (subpalabras / raíces)
+        def get_trigrams(text: str) -> set:
+            clean = "".join(c for c in text if c.isalnum())
+            return {clean[i:i+3] for i in range(len(clean) - 2)} if len(clean) >= 3 else set()
+
+        tri1 = get_trigrams(t1)
+        tri2 = get_trigrams(t2)
+        tri_overlap = 0.0
+        if tri1 and tri2:
+            tri_overlap = (2.0 * len(tri1 & tri2)) / (len(tri1) + len(tri2))
+
+        # Ponderación combinada
+        final_score = max(ratio, (token_overlap * 0.6) + (tri_overlap * 0.4))
+        return round(float(min(1.0, max(0.0, final_score))), 3)

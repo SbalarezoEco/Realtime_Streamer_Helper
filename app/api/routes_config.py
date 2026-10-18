@@ -85,30 +85,46 @@ async def list_audio_devices():
 
 
 @router.get("/fuel-meter")
-async def calculate_fuel_meter():
-    """Calcula el Medidor de Combustible proyectando horas restantes de asistencia.
+async def calculate_fuel_meter(request: Request):
+    """Calcula el Medidor de Combustible proyectando horas restantes de asistencia y estado de salvaguarda.
     
-    Basado en el límite diario gratuito de Gemini (1,500 RPD) y la frecuencia
-    del Gatillo Dual configurada por el streamer.
+    Basado en el modo de generación por lotes (Batch Prompting) y la salvaguarda de 5 capas.
     """
     config = await get_user_config()
     chat_sec = config.tiempo_inactividad_chat
     voice_sec = config.tiempo_inactividad_voz
     cooldown_sec = config.cooldown_segundos
 
-    # Tiempo mínimo entre dos disparos posibles en el peor de los casos (inactividad total)
     intervalo_minimo_segundos = max(chat_sec, voice_sec) + cooldown_sec
     disparos_por_hora_max = 3600 / max(intervalo_minimo_segundos, 15)
 
-    # Límite gratuito diario de Gemini Flash = 1,500 solicitudes por día
     limite_diario_requests = 1500
-    # Consumo típico promedio: ~30-40 disparos por hora con pausas reales
-    horas_asistencia_estimadas = round(limite_diario_requests / max(disparos_por_hora_max, 1), 1)
+    # Con generación por lote (1 llamada = ~10 sugerencias), cada llamada rinde 10x
+    factor_lote = 10
+    horas_asistencia_estimadas = round((limite_diario_requests * factor_lote) / max(disparos_por_hora_max, 1), 1)
+
+    state: Optional[AppStateManager] = None
+    if hasattr(request.app, "state") and hasattr(request.app.state, "manager"):
+        state = request.app.state.manager
+
+    circuit_status = state.circuit_breaker_status if state else "CLOSED"
+    quota_exhausted = state.quota_exhausted if state else False
+    buffer_counts = state.get_buffer_counts() if state else {"ancla_narrativa": 0, "rompehielos": 0}
+
+    modo_salvaguarda = "IA Conectada (Modo Lote 1 RPD = 10x)"
+    if quota_exhausted or circuit_status == "OPEN":
+        modo_salvaguarda = "Salvaguarda Offline Activa (Cero Cuota / Búfer y Semilla)"
+    elif circuit_status == "HALF_OPEN":
+        modo_salvaguarda = "Probando Reconexión con Gemini..."
 
     return {
         "intervalo_minimo_entre_sugerencias_segundos": intervalo_minimo_segundos,
         "max_sugerencias_por_hora": round(disparos_por_hora_max, 1),
         "limite_diario_solicitudes": limite_diario_requests,
         "horas_asistencia_diaria_estimadas": horas_asistencia_estimadas,
-        "estado_combustible": "Excelente (100% Gratuito)" if horas_asistencia_estimadas > 10 else "Moderado"
+        "estado_combustible": "Excelente (100% Gratuito)" if horas_asistencia_estimadas > 10 else "Moderado",
+        "circuit_breaker_status": circuit_status,
+        "quota_exhausted": quota_exhausted,
+        "buffer_counts": buffer_counts,
+        "modo_salvaguarda": modo_salvaguarda
     }

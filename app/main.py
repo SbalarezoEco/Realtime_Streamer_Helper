@@ -80,6 +80,21 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     except Exception as seed_err:
         logger.debug(f"No se pudieron precargar mensajes recientes: {seed_err}")
 
+    # 5. Precargar búfer dinámico de sugerencias inicial (Salvaguarda t=0 en memoria)
+    try:
+        from app.core.seed_bank import get_seed_suggestions
+        app.state.manager.add_buffered_suggestions(
+            "ancla_narrativa",
+            get_seed_suggestions("gaming_general", "ancla_narrativa")[:5]
+        )
+        app.state.manager.add_buffered_suggestions(
+            "rompehielos",
+            get_seed_suggestions("gaming_general", "rompehielos")[:5]
+        )
+        logger.info("Búfer dinámico de sugerencias inicializado con salvaguarda de t=0.")
+    except Exception as buf_err:
+        logger.debug(f"No se pudo precargar búfer inicial: {buf_err}")
+
     logger.info("Todos los servicios del asistente han sido inyectados en el ciclo de vida.")
 
     yield

@@ -46,6 +46,18 @@ class AppStateManager:
         # Nivel acústico en tiempo real (para el VU-Meter del frontend)
         self.current_audio_rms: float = 0.0
 
+        # Salvaguarda de Cuota y Resiliencia (Circuit Breaker & Buffer Dinámico)
+        self.circuit_breaker_status: str = "CLOSED"  # CLOSED, OPEN, HALF_OPEN
+        self.quota_exhausted: bool = False
+        self.circuit_cooldown_until: float = 0.0
+        self.circuit_failure_count: int = 0
+        self.stream_category: str = "gaming_general"
+        self.stream_title: str = ""
+        self._suggestion_buffer: Dict[str, deque[str]] = {
+            "ancla_narrativa": deque(),
+            "rompehielos": deque()
+        }
+
         # Tareas en segundo plano activas
         self._background_tasks: List[asyncio.Task] = []
 
@@ -172,6 +184,70 @@ class AppStateManager:
                 self.consecutive_ignored_suggestions += 1
                 logger.info(f"Sugerencia IGNORADA. Consecutivas ignoradas: {self.consecutive_ignored_suggestions}")
 
+    # ==========================================================================
+    # Métodos de Resiliencia, Buffer Dinámico y Circuit Breaker
+    # ==========================================================================
+
+    def is_circuit_open(self) -> bool:
+        """Determina si el Circuit Breaker está abierto impidiendo llamadas remotas."""
+        if self.circuit_breaker_status == "OPEN":
+            # Si el tiempo de enfriamiento ya transcurrió, pasamos a HALF_OPEN
+            if time.monotonic() >= self.circuit_cooldown_until:
+                self.circuit_breaker_status = "HALF_OPEN"
+                logger.info("Circuit Breaker pasó a estado HALF_OPEN (probando recuperación).")
+                return False
+            return True
+        return False
+
+    def trip_circuit_breaker(self, is_429: bool = False, cooldown_seconds: float = 1800.0) -> None:
+        """Abre el Circuit Breaker al detectar errores de cuota (429) o indisponibilidad (503)."""
+        self.circuit_failure_count += 1
+        self.circuit_breaker_status = "OPEN"
+        self.circuit_cooldown_until = time.monotonic() + cooldown_seconds
+        if is_429:
+            self.quota_exhausted = True
+            logger.warning(
+                f"Circuit Breaker ABIERTO por agotamiento de cuota (429). "
+                f"Modo Salvaguarda Local activado por {int(cooldown_seconds)}s."
+            )
+        else:
+            logger.warning(
+                f"Circuit Breaker ABIERTO por fallo del servicio LLM (consecutivos: {self.circuit_failure_count}). "
+                f"Modo Salvaguarda Local activado por {int(cooldown_seconds)}s."
+            )
+
+    def reset_circuit_breaker(self) -> None:
+        """Restablece el Circuit Breaker a estado CLOSED tras una llamada exitosa."""
+        self.circuit_breaker_status = "CLOSED"
+        self.quota_exhausted = False
+        self.circuit_failure_count = 0
+        self.circuit_cooldown_until = 0.0
+
+    def add_buffered_suggestions(self, suggestion_type: str, items: List[str]) -> None:
+        """Agrega sugerencias generadas en lote al búfer en memoria."""
+        key = "rompehielos" if "rompe" in suggestion_type.lower() else "ancla_narrativa"
+        buffer_deque = self._suggestion_buffer.setdefault(key, deque())
+        for text in items:
+            clean = text.strip()
+            if clean and clean not in buffer_deque:
+                buffer_deque.append(clean)
+        logger.info(f"Búfer de {key} actualizado. Total en cola: {len(buffer_deque)}")
+
+    def pop_buffered_suggestion(self, suggestion_type: str) -> Optional[str]:
+        """Extrae la siguiente sugerencia del búfer si está disponible."""
+        key = "rompehielos" if "rompe" in suggestion_type.lower() else "ancla_narrativa"
+        buffer_deque = self._suggestion_buffer.get(key)
+        if buffer_deque and len(buffer_deque) > 0:
+            return buffer_deque.popleft()
+        return None
+
+    def get_buffer_counts(self) -> Dict[str, int]:
+        """Retorna el número de sugerencias disponibles en cada búfer."""
+        return {
+            "ancla_narrativa": len(self._suggestion_buffer.get("ancla_narrativa", [])),
+            "rompehielos": len(self._suggestion_buffer.get("rompehielos", []))
+        }
+
     def get_status_summary(self) -> Dict[str, Any]:
         """Genera un reporte instantáneo del estado de la aplicación."""
         now = time.monotonic()
@@ -191,5 +267,9 @@ class AppStateManager:
             "consecutive_ignored_suggestions": self.consecutive_ignored_suggestions,
             "is_evaluating_validation": self.is_evaluating_validation,
             "current_audio_rms": round(self.current_audio_rms, 4),
-            "messages_in_window": len(self._chat_window)
+            "messages_in_window": len(self._chat_window),
+            "circuit_breaker_status": self.circuit_breaker_status,
+            "quota_exhausted": self.quota_exhausted,
+            "stream_category": self.stream_category,
+            "buffer_counts": self.get_buffer_counts()
         }

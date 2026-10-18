@@ -14,6 +14,13 @@ Asistente conversacional inteligente y ultraligero para micro-streamers en **You
 - **Eficiencia Acústica Extrema:**
   - *Modo Rendimiento Máximo:* VAD por energía RMS (<0.5% CPU). Whisper se activa únicamente durante 30 segundos tras cada sugerencia para comprobar si el streamer la aceptó.
   - *Modo Transcripción Total:* Transcripción continua para registro íntegro de la sesión.
+- **Arquitectura de Salvaguarda en 5 Capas (Zero-Failure Safeguard):**
+  - *Búfer Dinámico en Memoria:* Entrega instantánea (0ms) sin realizar llamadas de red.
+  - *Generación por Lote (Batch Prompting):* 1 sola petición a Gemini (1 RPD) genera 10-14 sugerencias de alta densidad, multiplicando por 10 el rendimiento de la cuota gratuita.
+  - *Circuit Breaker Proactivo:* Bloquea reintentos ante errores `429 (ResourceExhausted)` o `503 (Unavailable)` para no quemar la cuota diaria y activa el modo de ahorro sin interrupción visual en OBS.
+  - *Caché Persistente en SQLite:* Tabla `Sugerencias_Cache_Local` que reutiliza sugerencias exitosas de transmisiones anteriores según la temática del juego.
+  - *Banco Semilla Frío Offline:* Más de 60 disparadores conversacionales pre-empaquetados y clasificados por categoría (competitivo, historia, charla, dev, general) disponibles desde el segundo 0 ($t=0$).
+  - *Validación 100% Local:* Eliminación total de llamadas a la nube para embeddings en la verificación acústica, ahorrando el 50% de las peticiones diarias.
 - **Selector de Micrófono & VU-Meter en Vivo:** Selección precisa del dispositivo de entrada y calibración gráfica del umbral de ruido.
 - **Anti-Spam & Smart Backoff:** Cooldown configurable y retroceso inteligente si se ignoran sugerencias consecutivas.
 - **Canales WebSockets Segmentados (Cero Lag en OBS):**
@@ -70,7 +77,10 @@ El proyecto incluye una suite completa de pruebas unitarias, de integración, de
 # Ejecutar todas las pruebas con pytest
 .\.venv\Scripts\pytest -v tests
 ```
-- **49 pruebas automatizadas (100% aprobadas):**
+- **60 pruebas automatizadas (100% aprobadas):**
+  - `tests/test_seed_bank.py`: Catálogo offline (Banco Semilla Frío) con 50+ disparadores estructurados y selectores por audiencia.
+  - `tests/test_circuit_breaker.py`: Ciclo de vida del Circuit Breaker (CLOSED, OPEN, HALF_OPEN) y operaciones del búfer dinámico.
+  - `tests/test_resilience_safeguard_pipeline.py`: Flujo de integración de la salvaguarda en 5 capas ante cuota 429, caídas de red y arranque en frío ($t=0$).
   - `tests/test_demo_endpoints.py`: Endpoints de simulación interactiva para grabación de video (chat y pulso de voz).
   - `tests/test_e2e_user_journey.py`: Simulación integral de la experiencia del streamer (configuración, medidor de combustible, directo, chat, sugerencia, detención y reporte analítico post-stream).
   - `tests/test_frontend_ui.py`: Entrega de páginas HTML5 (`/config`, `/widget`, `/`), validación estricta de CSS para OBS (fondo transparente y alto contraste) y scripts de WebSockets.

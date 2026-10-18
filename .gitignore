@@ -58,3 +58,7 @@ whisper/
 # OS specific files
 .DS_Store
 Thumbs.db
+
+# User private docs & test cache
+extracted_original_doc.txt
+.pytest_cache/

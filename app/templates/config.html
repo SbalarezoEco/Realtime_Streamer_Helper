@@ -72,6 +72,10 @@
                 <div id="fuel-quota-details" class="fuel-label">
                     Calculando parámetros de inactividad...
                 </div>
+                <div id="fuel-safeguard-badge" style="margin-top: 10px; font-size: 0.85rem; color: #38BDF8; font-weight: 600; display: flex; align-items: center; gap: 6px;">
+                    🛡️ Salvaguarda 5 Capas: <span id="safeguard-status-text" style="color: #F8FAFC;">Iniciando sistema...</span>
+                    <span id="buffer-count-badge" class="badge" style="background: rgba(56, 189, 248, 0.2); color: #38BDF8; margin-left: auto;">Búfer: 0 anclas / 0 rompehielos</span>
+                </div>
             </div>
         </section>
 
@@ -183,6 +187,19 @@
                     <span id="cooldown-val" style="color: var(--secondary);">60s</span>
                 </div>
                 <input type="range" id="cooldown-slider" min="20" max="300" step="10" value="60">
+            </div>
+
+            <div style="display: flex; gap: 16px; align-items: center; justify-content: space-between; margin-bottom: 12px;">
+                <div class="form-group" style="flex: 1; margin-bottom: 0;">
+                    <label class="form-label" for="category-select">Categoría del Stream</label>
+                    <select id="category-select" class="form-control">
+                        <option value="gaming_general">🎮 Videojuegos (General)</option>
+                        <option value="gaming_competitive">🏆 Competitivo / Ranked</option>
+                        <option value="gaming_story">📖 Historia / RPG / Lore</option>
+                        <option value="just_chatting">💬 Just Chatting / Charla</option>
+                        <option value="creative_tech">💻 Creativo / Tech / Dev</option>
+                    </select>
+                </div>
             </div>
 
             <div style="display: flex; gap: 16px; align-items: center; justify-content: space-between;">

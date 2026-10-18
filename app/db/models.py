@@ -23,6 +23,7 @@ CREATE TABLE IF NOT EXISTS Configuracion_Usuario (
     idioma TEXT DEFAULT 'es',
     auto_finalizar_stream INTEGER DEFAULT 0,
     sonido_notificacion INTEGER DEFAULT 1,
+    categoria_stream TEXT DEFAULT 'gaming_general',
     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
 """
@@ -73,6 +74,23 @@ CREATE_INDEX_VALIDACIONES_SUGERENCIA = """
 CREATE INDEX IF NOT EXISTS idx_validaciones_sugerencia ON Validacion_Desempeno_IA (sugerencia_id);
 """
 
+CREATE_TABLE_CACHE_SUGERENCIAS = """
+CREATE TABLE IF NOT EXISTS Sugerencias_Cache_Local (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    categoria TEXT DEFAULT 'gaming_general',
+    tipo_sugerencia TEXT NOT NULL,
+    texto TEXT NOT NULL UNIQUE,
+    fuente TEXT DEFAULT 'semilla',
+    veces_usada INTEGER DEFAULT 0,
+    ultimo_uso TIMESTAMP,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+"""
+
+CREATE_INDEX_CACHE_CATEGORIA_TIPO = """
+CREATE INDEX IF NOT EXISTS idx_cache_categoria_tipo ON Sugerencias_Cache_Local (categoria, tipo_sugerencia);
+"""
+
 ALL_TABLE_STATEMENTS = [
     CREATE_TABLE_CONFIGURACION,
     CREATE_TABLE_LOG_CHAT,
@@ -81,6 +99,8 @@ ALL_TABLE_STATEMENTS = [
     CREATE_INDEX_SUGERENCIAS_SESION,
     CREATE_TABLE_VALIDACIONES,
     CREATE_INDEX_VALIDACIONES_SUGERENCIA,
+    CREATE_TABLE_CACHE_SUGERENCIAS,
+    CREATE_INDEX_CACHE_CATEGORIA_TIPO,
 ]
 
 
@@ -102,6 +122,7 @@ class UserConfigModel(BaseModel):
     idioma: str = "es"
     auto_finalizar_stream: bool = False
     sonido_notificacion: bool = True
+    categoria_stream: str = "gaming_general"
     updated_at: Optional[datetime] = None
 
 

@@ -6,7 +6,13 @@ from app.core.logging_config import logger
 from app.core.state import AppStateManager
 from app.services.llm_service import LLMService
 from app.services.validator_service import ValidatorService
-from app.db.crud import get_user_config, save_suggestion
+from app.db.crud import (
+    get_user_config,
+    save_suggestion,
+    get_next_cached_suggestion,
+    record_cached_suggestion_used,
+    save_cached_suggestions
+)
 
 
 class TriggerService:
@@ -98,25 +104,87 @@ class TriggerService:
         language: str = "es",
         is_manual: bool = False
     ) -> Optional[Dict[str, Any]]:
-        """Ejecuta la generación y emisión de una sugerencia hacia OBS y el Dashboard."""
+        """Ejecuta la generación y emisión de una sugerencia hacia OBS con salvaguarda en 5 capas."""
         if not self.state.is_session_active:
             logger.warning("Intento de disparar sugerencia sin una sesión activa.")
             return None
 
-        # 1. Obtener contexto de la sesión
+        # 1. Obtener contexto de la sesión y audiencia
         viewers = self.state.concurrent_viewers
-        recent_chat = await self.state.get_recent_chat_context()
+        is_solo = viewers <= 1
+        suggestion_type = "ancla_narrativa" if is_solo else "rompehielos"
+        category = getattr(self.state, "stream_category", "gaming_general") or "gaming_general"
+        stream_title = getattr(self.state, "stream_title", "")
 
-        # 2. Generar sugerencia adaptativa con Gemini
-        suggestion_data = await self.llm_service.generate_suggestion(
-            viewers=viewers,
-            recent_chat=recent_chat,
-            language=language
-        )
+        suggestion_text = ""
+        tokens_used = 0
+        fuente = "gemini_live"
 
-        suggestion_text = suggestion_data["texto"]
-        suggestion_type = suggestion_data["tipo"]
-        tokens_used = suggestion_data["tokens_usados"]
+        # CAPA 1: Búfer dinámico precargado en memoria (0ms / 0 RPD)
+        buffered_text = self.state.pop_buffered_suggestion(suggestion_type)
+        if buffered_text:
+            suggestion_text = buffered_text
+            fuente = "buffer_dinamico"
+            logger.info(f"Sugerencia servida desde el búfer dinámico: '{suggestion_text[:45]}...'")
+
+        # CAPA 2: Generación en Lote inteligente (1 RPD = 10 sugerencias) si circuito está cerrado
+        elif not self.state.is_circuit_open() and self.llm_service._client:
+            try:
+                batch_data = await self.llm_service.generate_suggestion_batch(
+                    category=category,
+                    stream_title=stream_title,
+                    language=language
+                )
+                if batch_data.get("is_429"):
+                    self.state.trip_circuit_breaker(is_429=True)
+                elif batch_data.get("error"):
+                    self.state.trip_circuit_breaker(is_429=False)
+                else:
+                    self.state.reset_circuit_breaker()
+                    anclas = batch_data.get("anclas", [])
+                    rompehielos = batch_data.get("rompehielos", [])
+                    self.state.add_buffered_suggestions("ancla_narrativa", anclas)
+                    self.state.add_buffered_suggestions("rompehielos", rompehielos)
+
+                    # Persistir en SQLite Sugerencias_Cache_Local
+                    cache_items = [
+                        {"categoria": category, "tipo_sugerencia": "ancla_narrativa", "texto": t, "fuente": "gemini_batch"}
+                        for t in anclas
+                    ] + [
+                        {"categoria": category, "tipo_sugerencia": "rompehielos", "texto": t, "fuente": "gemini_batch"}
+                        for t in rompehielos
+                    ]
+                    await save_cached_suggestions(cache_items, db_path=self.db_path)
+
+                    suggestion_text = self.state.pop_buffered_suggestion(suggestion_type) or ""
+                    tokens_used = 120
+                    fuente = "gemini_batch"
+            except Exception as batch_err:
+                logger.warning(f"Error generando lote Gemini: {batch_err}")
+                self.state.trip_circuit_breaker(is_429=("429" in str(batch_err)))
+
+        # CAPA 3: Caché persistente en SQLite (prioriza sugerencias históricas menos usadas)
+        if not suggestion_text:
+            try:
+                cached_text = await get_next_cached_suggestion(
+                    categoria=category,
+                    tipo_sugerencia=suggestion_type,
+                    db_path=self.db_path
+                )
+                if cached_text:
+                    suggestion_text = cached_text
+                    fuente = "sqlite_cache"
+                    await record_cached_suggestion_used(cached_text, db_path=self.db_path)
+                    logger.info(f"Sugerencia servida desde SQLite Caché: '{suggestion_text[:45]}...'")
+            except Exception as cache_err:
+                logger.debug(f"Error consultando caché SQLite: {cache_err}")
+
+        # CAPA 4: Banco Semilla Frío en memoria (100% garantizado en t=0)
+        if not suggestion_text:
+            from app.core.seed_bank import get_random_seed_suggestion
+            suggestion_text = get_random_seed_suggestion(category=category, is_solo=is_solo)
+            fuente = "seed_bank_offline"
+            logger.info(f"Sugerencia servida desde Banco Semilla Frío: '{suggestion_text[:45]}...'")
 
         # 3. Guardar en SQLite en la tabla Registro_Sugerencias_LLM
         sug_id = 0
@@ -147,7 +215,8 @@ class TriggerService:
             "tipo": suggestion_type,
             "espectadores": viewers,
             "timeout": 15,
-            "is_manual": is_manual
+            "is_manual": is_manual,
+            "fuente": fuente
         }
 
         # 5. Emitir exclusivamente al widget de OBS Studio
