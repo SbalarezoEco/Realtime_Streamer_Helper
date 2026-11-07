@@ -19,7 +19,7 @@ Asistente conversacional inteligente y ultraligero para micro-streamers en **You
   - *Generación por Lote (Batch Prompting):* 1 sola petición a Gemini (1 RPD) genera 10-14 sugerencias de alta densidad, multiplicando por 10 el rendimiento de la cuota gratuita.
   - *Circuit Breaker Proactivo:* Bloquea reintentos ante errores `429 (ResourceExhausted)` o `503 (Unavailable)` para no quemar la cuota diaria y activa el modo de ahorro sin interrupción visual en OBS.
   - *Caché Persistente en SQLite:* Tabla `Sugerencias_Cache_Local` que reutiliza sugerencias exitosas de transmisiones anteriores según la temática del juego.
-  - *Banco Semilla Frío Offline:* Más de 60 disparadores conversacionales pre-empaquetados y clasificados por categoría (competitivo, historia, charla, dev, general) disponibles desde el segundo 0 ($t=0$).
+  - *Banco Semilla Frío Offline:* 53 disparadores conversacionales pre-empaquetados y clasificados por categoría (competitivo, historia, charla, dev, general) disponibles desde el segundo 0 ($t=0$).
   - *Validación 100% Local:* Eliminación total de llamadas a la nube para embeddings en la verificación acústica, ahorrando el 50% de las peticiones diarias.
 - **Selector de Micrófono & VU-Meter en Vivo:** Selección precisa del dispositivo de entrada y calibración gráfica del umbral de ruido.
 - **Anti-Spam & Smart Backoff:** Cooldown configurable y retroceso inteligente si se ignoran sugerencias consecutivas.
