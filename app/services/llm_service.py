@@ -102,6 +102,9 @@ class ProviderHealth:
     consecutive_failures: int = 0
     last_success_at: float = 0.0
     last_error: str = ""
+    # Número de secuencia (LLMService._health_seq) del suceso que puso la pausa actual. Una petición
+    # que salió antes de ese suceso no puede quitarla al terminar bien (su éxito es más antiguo).
+    pause_seq: int = 0
 
 
 @dataclass
@@ -146,6 +149,10 @@ class LLMService:
         # Versión de la configuración (clave + modelo) de cada proveedor. Una petición recuerda la
         # versión con la que salió; si al volver ya es otra, su resultado no toca la salud nueva.
         self._config_version: Dict[str, int] = {pid: 0 for pid in PROVIDERS}
+        # Reloj lógico de la salud: crece con cada pausa registrada (fallo o pausa restaurada de
+        # SQLite). Cada petición anota su valor al salir; si al volver con éxito la pausa del
+        # proveedor tiene un número mayor, esa pausa es posterior y el éxito no la borra.
+        self._health_seq = 0
         self._transport = transport
         self._http_client: Optional[httpx.AsyncClient] = None
         self._clock = clock
@@ -244,6 +251,7 @@ class LLMService:
                     health.paused_until = c.pausa_hasta
                     health.pause_type = c.pausa_tipo
                     health.pause_detail = c.pausa_detalle
+                    health.pause_seq = self._next_health_seq()
 
     def update_api_key(self, new_key: str, provider_id: str = "gemini") -> None:
         """Compatibilidad: cambia la clave de un proveedor en memoria."""
@@ -258,6 +266,14 @@ class LLMService:
         self._health[provider_id] = ProviderHealth()
         self._config_version[provider_id] += 1
         self._unsynced.discard(provider_id)  # la fila se reescribió con la configuración nueva
+
+    def _next_health_seq(self) -> int:
+        self._health_seq += 1
+        return self._health_seq
+
+    def health_seq(self) -> int:
+        """Valor actual del reloj de salud; se anota justo antes de enviar cada petición."""
+        return self._health_seq
 
     def config_version(self, provider_id: str) -> int:
         return self._config_version.get(provider_id, 0)
@@ -356,7 +372,10 @@ class LLMService:
         }
 
     # ------------------------------------------------------------------ registro de resultados
-    async def _record_success(self, provider: ProviderSettings, purpose: str, version: int) -> None:
+    async def _record_success(
+        self, provider: ProviderSettings, purpose: str, version: int, started_seq: int
+    ) -> None:
+        """`started_seq` es `health_seq()` en el momento de enviar la petición."""
         now = self._clock()
         # La generación ocurrió (el panel la muestra) aunque la configuración haya cambiado después
         self.last_response = {
@@ -372,9 +391,20 @@ class LLMService:
                 logger.info(f"IA {PROVIDERS[provider.id].nombre}: respuesta de una configuración anterior; su salud no se modifica.")
                 return
             health = self._health[provider.id]
+            health.last_success_at = now
+            if health.pause_seq > started_seq:
+                # Otra petición con esta misma clave/modelo falló (p. ej. 429 con Retry-After)
+                # después de que esta saliera: esa información es más nueva que este éxito y su
+                # pausa se respeta entera, en memoria y en SQLite.
+                logger.info(
+                    f"IA {PROVIDERS[provider.id].nombre}: respuesta correcta de una petición anterior a "
+                    f"la pausa actual ({health.pause_type}); la pausa se mantiene."
+                )
+                if provider.id in self._unsynced:
+                    await self._save_pause(provider, health)
+                return
             had_pause = bool(health.paused_until or health.pause_type)
             health.consecutive_failures = 0
-            health.last_success_at = now
             health.last_error = ""
             health.paused_until = 0.0
             health.pause_type = ""
@@ -402,6 +432,7 @@ class LLMService:
         health.pause_type = pause_type(error)
         health.pause_detail = lp.sanitize(error.message, provider.api_key)
         health.last_error = health.pause_detail
+        health.pause_seq = self._next_health_seq()
         logger.warning(
             f"IA {PROVIDERS[provider.id].nombre} ({provider.model}) falló: "
             f"{PAUSE_LABELS.get(health.pause_type, health.pause_type)} — {health.pause_detail.rstrip('.')}. "
@@ -472,6 +503,7 @@ class LLMService:
             if self._is_paused(provider.id):
                 continue  # otra cadena lo pausó mientras esta avanzaba
             timeout = min(call_timeout, remaining)
+            started_seq = self.health_seq()
             try:
                 # El timeout de httpx solo limita cada espera de red (un servidor que gotea
                 # bytes nunca lo agota); wait_for impone el plazo total y cancela la llamada.
@@ -505,7 +537,7 @@ class LLMService:
                 attempts.append({"proveedor": provider.id, "resultado": lp.RESPUESTA_INVALIDA})
                 continue
 
-            await self._record_success(provider, purpose, versions[provider.id])
+            await self._record_success(provider, purpose, versions[provider.id], started_seq)
             attempts.append({"proveedor": provider.id, "resultado": "ok"})
             return ChainResult(
                 ok=True, text=reply.text, data=data, provider=provider.id,
@@ -522,6 +554,7 @@ class LLMService:
         if not provider.api_key:
             return {"ok": False, "tipo": "sin_clave", "mensaje": "Primero guarda una clave para este proveedor."}
         version = self._config_version[provider.id]
+        started_seq = self.health_seq()
         try:
             try:
                 await asyncio.wait_for(
@@ -542,7 +575,9 @@ class LLMService:
             }
         async with self._lock():
             health = self._health[provider.id]
-            if self._is_current(provider, version) and health.pause_type in CONFIG_PAUSE_TYPES:
+            # Solo quita una pausa que ya existía al salir la prueba, no una registrada mientras tanto
+            if (self._is_current(provider, version) and health.pause_type in CONFIG_PAUSE_TYPES
+                    and health.pause_seq <= started_seq):
                 self.clear_pause(provider.id)
                 await self._save_pause(provider, self._health[provider.id])
         return {
