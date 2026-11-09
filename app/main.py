@@ -4,6 +4,7 @@ from pathlib import Path
 from contextlib import asynccontextmanager
 from typing import AsyncGenerator
 from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, FileResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.cors import CORSMiddleware
@@ -123,6 +124,18 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         await app.state.manager.stop_session()
 
     logger.info("Recursos liberados correctamente.")
+
+
+def redact_validation_errors(errors) -> list:
+    """Deja de cada error de validación solo `type`, `loc` y `msg` (nunca el valor recibido)."""
+    safe = []
+    for err in errors:
+        safe.append({
+            "type": str(err.get("type", "")),
+            "loc": [part if isinstance(part, (str, int)) else str(part) for part in err.get("loc", ())],
+            "msg": str(err.get("msg", "")),
+        })
+    return safe
 
 
 def create_app() -> FastAPI:
@@ -257,6 +270,13 @@ def create_app() -> FastAPI:
             "websockets": ws_manager.get_connection_counts(),
             "ia": request.app.state.llm_service.summary()
         }
+
+    # Errores de validación (422) sin eco de lo recibido. El manejador predeterminado de FastAPI
+    # devuelve `detail[].input` (y `ctx`), que incluiría una clave API rechazada por tener un
+    # salto de línea o un largo inválido. Solo se devuelve qué campo falló y por qué.
+    @app.exception_handler(RequestValidationError)
+    async def validation_exception_handler(request: Request, exc: RequestValidationError):
+        return JSONResponse(status_code=422, content={"detail": redact_validation_errors(exc.errors())})
 
     # Manejador global de excepciones
     @app.exception_handler(Exception)

@@ -478,6 +478,14 @@ async def save_provider_order(order: List[str], db_path: str | None = None) -> L
     return await get_provider_configs(db_path)
 
 
+def _effective_model(provider_id: str, modelo: Optional[str]) -> str:
+    """Modelo que usará de verdad la cola (el mismo criterio que `LLMService._normalize`)."""
+    spec = PROVIDERS.get(provider_id)
+    if spec is None:
+        return modelo or ""
+    return modelo if modelo in spec.modelos else spec.modelo_por_defecto
+
+
 async def update_provider_config(
     provider_id: str,
     updates: Dict[str, Any],
@@ -485,7 +493,10 @@ async def update_provider_config(
 ) -> List[ProviderConfigModel]:
     """Actualiza clave, modelo o interruptor de un proveedor.
 
-    Cambiar la clave o el modelo borra la pausa guardada: la causa del fallo pudo haber sido esa.
+    Cambiar de verdad la clave o el modelo borra la pausa guardada: la causa del fallo pudo haber
+    sido esa. Volver a guardar los mismos valores la conserva, igual que hace la memoria
+    (`LLMService.apply_saved_configs` solo reinicia la salud si la clave o el modelo cambian);
+    si no, reiniciar tras un guardado idéntico liberaría antes de tiempo una pausa de horas.
     """
     allowed = {"habilitado", "api_key", "modelo"}
     filtered = {k: v for k, v in updates.items() if k in allowed}
@@ -493,18 +504,38 @@ async def update_provider_config(
         return await get_provider_configs(db_path)
     if "habilitado" in filtered:
         filtered["habilitado"] = 1 if filtered["habilitado"] else 0
-
-    set_clauses = [f"{field} = ?" for field in filtered]
-    if "api_key" in filtered or "modelo" in filtered:
-        set_clauses += ["pausa_hasta = 0", "pausa_tipo = ''", "pausa_detalle = ''"]
-    set_clauses.append("updated_at = CURRENT_TIMESTAMP")
+    if "api_key" in filtered:
+        filtered["api_key"] = (filtered["api_key"] or "").strip()
 
     async with get_db_connection(db_path) as db:
-        await db.execute(
-            f"UPDATE Proveedores_IA SET {', '.join(set_clauses)} WHERE proveedor = ?;",
-            (*filtered.values(), provider_id),
-        )
-        await db.commit()
+        # Lectura y escritura en la misma transacción: nadie cambia la fila entre la comparación y el UPDATE
+        await db.execute("BEGIN IMMEDIATE;")
+        try:
+            async with db.execute(
+                "SELECT api_key, modelo FROM Proveedores_IA WHERE proveedor = ?;", (provider_id,)
+            ) as cursor:
+                row = await cursor.fetchone()
+            config_changed = False
+            if row is not None:
+                if "api_key" in filtered and (row["api_key"] or "").strip() != filtered["api_key"]:
+                    config_changed = True
+                if "modelo" in filtered and (
+                    _effective_model(provider_id, row["modelo"]) != _effective_model(provider_id, filtered["modelo"])
+                ):
+                    config_changed = True
+
+            set_clauses = [f"{field} = ?" for field in filtered]
+            if config_changed:
+                set_clauses += ["pausa_hasta = 0", "pausa_tipo = ''", "pausa_detalle = ''"]
+            set_clauses.append("updated_at = CURRENT_TIMESTAMP")
+            await db.execute(
+                f"UPDATE Proveedores_IA SET {', '.join(set_clauses)} WHERE proveedor = ?;",
+                (*filtered.values(), provider_id),
+            )
+            await db.commit()
+        except Exception:
+            await db.rollback()
+            raise
     return await get_provider_configs(db_path)
 
 
