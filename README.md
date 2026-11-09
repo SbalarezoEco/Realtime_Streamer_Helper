@@ -26,7 +26,7 @@ Asistente conversacional ligero para micro-streamers en **YouTube Live** y **OBS
 - **Conciencia de Audiencia con espectadores reales:** la app lee cada minuto cuántas personas ven el directo.
   - *0 a 1 espectadores (modo solo):* anclas narrativas para pensar en voz alta.
   - *2 o más (modo comunidad):* rompehielos, trivias y preguntas al chat.
-  - El panel muestra el número, cuándo se actualizó y avisa si el dato es antiguo, si el canal oculta el contador o si el directo terminó. Al cambiar de directo no se reutiliza el número del anterior.
+  - El panel muestra el número, cuándo se actualizó y avisa si el dato es antiguo, si el canal oculta el contador o si el directo terminó; en esos dos casos el contador vuelve a 0 (modo solo). Un fallo de red conserva el último número. Al cambiar de directo no se reutiliza el número del anterior.
 - **Proveedores de IA con orden de respaldo (ver abajo):** Gemini, Groq, Claude y ChatGPT como tarjetas fijas que se ordenan arrastrando.
 - **Salvaguarda en capas (OBS nunca se queda sin sugerencia):**
   1. *Búfer en memoria:* entrega instantánea. Cada sugerencia guarda qué IA y qué modelo la generó.
@@ -61,7 +61,7 @@ Cuando un proveedor falla, se salta al siguiente y ese proveedor queda en pausa 
 | Respuesta malformada | 1 min |
 | Sin conexión / sin respuesta a tiempo | 30 s, creciendo hasta 5 min |
 
-Cada llamada tiene un tiempo máximo (20 s para sugerencias, 45 s para el informe) y cada cadena prueba cada proveedor como máximo una vez. Las pausas se guardan y se respetan tras reiniciar. El panel muestra qué IA está respondiendo, cuál generó la última sugerencia y cuándo vuelve cada proveedor en pausa.
+Cada llamada tiene un tiempo máximo (20 s para sugerencias, 45 s para el informe) y cada cadena prueba cada proveedor como máximo una vez. Las pausas se guardan y se respetan tras reiniciar. Si cambias la clave o el modelo mientras una petición está en camino, su resultado ya no pausa la configuración nueva. El panel muestra qué IA está respondiendo, de dónde salió la última sugerencia mostrada en OBS (IA, caché o banco semilla), qué IA generó el último lote o informe y cuándo vuelve cada proveedor en pausa.
 
 > Las cuotas de 5 h y semanales son propias de las suscripciones (Claude Pro, ChatGPT Plus). Las claves API cobran por uso y no siempre dicen qué límite se agotó: por eso la app usa la espera que indica el proveedor y, si no la indica, una pausa corta.
 
@@ -148,10 +148,11 @@ Las claves también se pueden poner en un `.env` (ver `.env.example`); solo rell
 .venv/bin/pytest -v tests              # Linux
 ```
 
-**109 pruebas.** Ninguna usa claves reales ni red: `tests/conftest.py` vacía las claves y `tests/llm_fakes.py` simula las respuestas HTTP de los 4 proveedores. Entre otras cubren:
+**121 pruebas.** Ninguna usa claves reales ni red: `tests/conftest.py` vacía las claves y `tests/llm_fakes.py` simula las respuestas HTTP de los 4 proveedores. Entre otras cubren:
 - `tests/test_llm_router.py`: orden de la cola, salto al siguiente y pausas por tráfico, cuota de 5 h, semanal, diaria, sin saldo, clave inválida, respuesta malformada y sin conexión en cada proveedor; claves fuera de logs.
 - `tests/test_provider_api.py`: la API nunca devuelve claves, validación del orden, orden y pausas que sobreviven a un reinicio, guardados simultáneos, migración de la clave de Gemini de la versión anterior.
 - `tests/test_trigger_fallback_and_viewers.py`: respaldo local inmediato si la IA tarda, origen de cada sugerencia, todos los proveedores caídos, informe con la misma cola y lectura de espectadores (en vivo, oculto, terminado, error, cambio de video).
+- `tests/test_stale_results.py`: un fallo de la clave anterior no pausa la nueva, los lotes pedidos antes de cambiar categoría o idioma se descartan, directo terminado u oculto ponen el contador a 0 y el panel separa la última sugerencia mostrada del último lote generado.
 - El resto: banco semilla, salvaguarda en capas, audio (también sin PortAudio), gatillo y validación, WebSockets, chat de YouTube, base de datos, panel y flujo completo del streamer.
 
 ---

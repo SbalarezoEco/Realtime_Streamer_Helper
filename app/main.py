@@ -56,7 +56,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         from app.db.crud import get_provider_configs, save_provider_pause
         app.state.llm_service.apply_saved_configs(await get_provider_configs(), restore_pauses=True)
         app.state.llm_service.set_pause_persistence(
-            lambda pid, until, kind, detail: save_provider_pause(pid, until, kind, detail)
+            lambda pid, until, kind, detail, **guard: save_provider_pause(pid, until, kind, detail, **guard)
         )
         logger.info(f"Cola de IA cargada: {app.state.llm_service.summary()['texto']}")
     except Exception as llm_err:

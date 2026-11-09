@@ -7,6 +7,12 @@ from typing import Optional, Dict, Any, List
 from app.core.logging_config import logger
 
 
+# Lecturas sin número que NO dicen nada de la audiencia (red caída, aún leyendo): se conserva el
+# último valor del mismo video. Cualquier otro estado sin número (oculto, terminado, no disponible)
+# invalida la audiencia: el contador vuelve a 0 y el modo pasa a «solo».
+TRANSIENT_VIEWER_STATUSES = frozenset({"error", "esperando"})
+
+
 class AppStateManager:
     """Gestor de estado centralizado, thread-safe e inyectable.
     
@@ -54,6 +60,13 @@ class AppStateManager:
             "ancla_narrativa": deque(),
             "rompehielos": deque()
         }
+        # Contexto (categoría + idioma) para el que vale el búfer. Cambia -> sube la generación
+        # y los lotes pedidos antes se descartan al llegar.
+        self.suggestion_language: str = "es"
+        self.buffer_generation: int = 0
+
+        # Origen de la última sugerencia EMITIDA a OBS (distinto del último lote GENERADO por la IA)
+        self.last_emitted_origin: Optional[Dict[str, Any]] = None
 
         # Espectadores reales de YouTube (lectura periódica sin cuota de Google)
         self.viewers_status: str = "sin_video"   # ok | oculto | terminado | error | sin_video | simulado
@@ -236,9 +249,30 @@ class AppStateManager:
         return item["texto"] if item else None
 
     def clear_suggestion_buffer(self) -> None:
-        """Vacía el búfer (al cambiar categoría o idioma las sugerencias ya no aplican)."""
+        """Vacía el búfer e invalida los lotes que aún se estén generando."""
         for buffer_deque in self._suggestion_buffer.values():
             buffer_deque.clear()
+        self.buffer_generation += 1
+
+    def set_suggestion_context(self, category: Optional[str], language: Optional[str]) -> bool:
+        """Fija categoría e idioma del búfer. Si alguno cambia, vacía el búfer e invalida los
+        lotes en curso. Devuelve True si hubo cambio."""
+        category = category or self.stream_category or "gaming_general"
+        language = language or self.suggestion_language or "es"
+        changed = category != self.stream_category or language != self.suggestion_language
+        self.stream_category = category
+        self.suggestion_language = language
+        if changed:
+            self.clear_suggestion_buffer()
+        return changed
+
+    def is_buffer_context_current(self, generation: int, category: str, language: str) -> bool:
+        """¿Un lote pedido con esta generación/categoría/idioma sigue valiendo para el búfer?"""
+        return (
+            generation == self.buffer_generation
+            and category == (self.stream_category or "gaming_general")
+            and language == self.suggestion_language
+        )
 
     def get_buffer_counts(self) -> Dict[str, int]:
         """Retorna el número de sugerencias disponibles en cada búfer."""
@@ -251,8 +285,10 @@ class AppStateManager:
         """Registra una lectura de espectadores.
 
         - Con número válido: se guarda junto a su hora y su video.
-        - Sin número (contador oculto, error, directo terminado): se conserva el último valor solo
-          si es del mismo video; si el video cambió, se descarta para no mezclar directos.
+        - Sin número por un fallo transitorio (error de red, aún leyendo): se conserva el último
+          valor solo si es del mismo video; si el video cambió, se descarta para no mezclar directos.
+        - Sin número porque el estado invalida la audiencia (contador oculto, directo terminado,
+          video no disponible): el contador vuelve a 0 aunque sea el mismo video.
         """
         if video_id != self.viewers_video_id:
             self.concurrent_viewers = 0
@@ -261,6 +297,9 @@ class AppStateManager:
         if count is not None and count >= 0:
             self.concurrent_viewers = int(count)
             self.viewers_updated_at = time.time()
+        elif status not in TRANSIENT_VIEWER_STATUSES:
+            self.concurrent_viewers = 0
+            self.viewers_updated_at = 0.0
         self.viewers_status = status
         self.viewers_message = message
 

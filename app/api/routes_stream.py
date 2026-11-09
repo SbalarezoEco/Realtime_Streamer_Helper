@@ -239,7 +239,7 @@ async def trigger_suggestion_now(request: Request):
 
     trigger_service: TriggerService = request.app.state.trigger_service
     config = await get_user_config()
-    state.stream_category = config.categoria_stream or state.stream_category
+    state.set_suggestion_context(config.categoria_stream, config.idioma)
     result = await trigger_service.fire_trigger(language=config.idioma, is_manual=True)
 
     if not result:

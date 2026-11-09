@@ -9,7 +9,7 @@
 
 import asyncio
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from difflib import SequenceMatcher
 from typing import Any, Awaitable, Callable, Dict, List, Optional
 
@@ -116,7 +116,9 @@ class ChainResult:
     error: str = ""
 
 
-PersistPause = Callable[[str, float, str, str], Awaitable[None]]
+# persist(proveedor, pausa_hasta, tipo, detalle, *, api_key=..., modelo=...): solo debe escribir si
+# la fila sigue teniendo esa clave y ese modelo (así un fallo antiguo no pausa una clave recién guardada).
+PersistPause = Callable[..., Awaitable[None]]
 
 
 class LLMService:
@@ -141,6 +143,9 @@ class LLMService:
                 else self._providers_from_settings()
         self._providers: List[ProviderSettings] = self._normalize(providers)
         self._health: Dict[str, ProviderHealth] = {pid: ProviderHealth() for pid in PROVIDERS}
+        # Versión de la configuración (clave + modelo) de cada proveedor. Una petición recuerda la
+        # versión con la que salió; si al volver ya es otra, su resultado no toca la salud nueva.
+        self._config_version: Dict[str, int] = {pid: 0 for pid in PROVIDERS}
         self._transport = transport
         self._http_client: Optional[httpx.AsyncClient] = None
         self._clock = clock
@@ -206,7 +211,7 @@ class LLMService:
         for provider in self._providers:
             old = old_by_id.get(provider.id)
             if old and (old.api_key != provider.api_key or old.model != provider.model):
-                self._health[provider.id] = ProviderHealth()
+                self._reset_for_new_config(provider.id)
         if restore_pauses:
             for c in configs:
                 health = self._health.get(c.proveedor)
@@ -220,8 +225,23 @@ class LLMService:
         for provider in self._providers:
             if provider.id == provider_id:
                 if provider.api_key != (new_key or "").strip():
-                    self._health[provider_id] = ProviderHealth()
+                    self._reset_for_new_config(provider_id)
                 provider.api_key = (new_key or "").strip()
+
+    def _reset_for_new_config(self, provider_id: str) -> None:
+        """Clave o modelo nuevos: salud limpia y nueva versión (invalida peticiones en curso)."""
+        self._health[provider_id] = ProviderHealth()
+        self._config_version[provider_id] += 1
+
+    def config_version(self, provider_id: str) -> int:
+        return self._config_version.get(provider_id, 0)
+
+    def _is_current(self, provider: ProviderSettings, version: int) -> bool:
+        """¿Sigue vigente la clave/modelo con la que salió esta petición?"""
+        if self._config_version.get(provider.id) != version:
+            return False
+        live = next((p for p in self._providers if p.id == provider.id), None)
+        return live is not None and live.api_key == provider.api_key and live.model == provider.model
 
     @property
     def api_key(self) -> str:
@@ -310,26 +330,40 @@ class LLMService:
         }
 
     # ------------------------------------------------------------------ registro de resultados
-    async def _record_success(self, provider: ProviderSettings, purpose: str) -> None:
-        health = self._health[provider.id]
-        had_pause = bool(health.paused_until or health.pause_type)
-        health.consecutive_failures = 0
-        health.last_success_at = self._clock()
-        health.last_error = ""
-        health.paused_until = 0.0
-        health.pause_type = ""
-        health.pause_detail = ""
+    async def _record_success(self, provider: ProviderSettings, purpose: str, version: int) -> None:
+        now = self._clock()
+        # La generación ocurrió (el panel la muestra) aunque la configuración haya cambiado después
         self.last_response = {
             "proveedor": provider.id,
             "nombre": PROVIDERS[provider.id].nombre,
             "modelo": provider.model,
-            "hora": round(health.last_success_at, 1),
+            "hora": round(now, 1),
             "uso": purpose,
         }
+        if not self._is_current(provider, version):
+            # Respuesta de una clave/modelo ya sustituidos: no dice nada de la salud de la nueva
+            logger.info(f"IA {PROVIDERS[provider.id].nombre}: respuesta de una configuración anterior; su salud no se modifica.")
+            return
+        health = self._health[provider.id]
+        had_pause = bool(health.paused_until or health.pause_type)
+        health.consecutive_failures = 0
+        health.last_success_at = now
+        health.last_error = ""
+        health.paused_until = 0.0
+        health.pause_type = ""
+        health.pause_detail = ""
         if had_pause:
-            await self._save_pause(provider.id, health)
+            await self._save_pause(provider, health)
 
-    async def _record_failure(self, provider: ProviderSettings, error: lp.ProviderError) -> None:
+    async def _record_failure(self, provider: ProviderSettings, error: lp.ProviderError, version: int) -> bool:
+        """Pausa al proveedor. Devuelve False (sin tocar ni guardar nada) si el fallo es de una
+        clave/modelo que ya se sustituyó mientras la petición estaba en vuelo."""
+        if not self._is_current(provider, version):
+            logger.info(
+                f"IA {PROVIDERS[provider.id].nombre}: se descarta un fallo de la configuración anterior "
+                f"({pause_type(error)}); la clave o el modelo actuales no se pausan."
+            )
+            return False
         health = self._health[provider.id]
         health.consecutive_failures += 1
         seconds = compute_pause(error, health.consecutive_failures)
@@ -342,15 +376,19 @@ class LLMService:
             f"{PAUSE_LABELS.get(health.pause_type, health.pause_type)} — {health.pause_detail.rstrip('.')}. "
             f"En pausa {int(seconds)} s."
         )
-        await self._save_pause(provider.id, health)
+        await self._save_pause(provider, health)
+        return True
 
-    async def _save_pause(self, provider_id: str, health: ProviderHealth) -> None:
+    async def _save_pause(self, provider: ProviderSettings, health: ProviderHealth) -> None:
         if not self._persist_pause:
             return
         try:
-            await self._persist_pause(provider_id, health.paused_until, health.pause_type, health.pause_detail)
+            await self._persist_pause(
+                provider.id, health.paused_until, health.pause_type, health.pause_detail,
+                api_key=provider.api_key, modelo=provider.model,
+            )
         except Exception as exc:
-            logger.debug(f"No se pudo guardar la pausa de {provider_id}: {exc}")
+            logger.debug(f"No se pudo guardar la pausa de {provider.id}: {exc}")
 
     def clear_pause(self, provider_id: str) -> None:
         if provider_id in self._health:
@@ -383,7 +421,9 @@ class LLMService:
         """Prueba los proveedores disponibles en orden; cada uno como máximo una vez."""
         call_timeout = call_timeout or self.BATCH_CALL_TIMEOUT
         chain_budget = chain_budget or self.BATCH_CHAIN_BUDGET
-        snapshot = list(self.available_providers())
+        # Copias: si la clave cambia en memoria durante la cadena, esta petición sigue con la suya
+        snapshot = [replace(p) for p in self.available_providers()]
+        versions = {p.id: self._config_version[p.id] for p in snapshot}
         attempts: List[Dict[str, Any]] = []
         if not snapshot:
             return ChainResult(ok=False, error="ningún proveedor de IA disponible", attempts=attempts)
@@ -409,7 +449,7 @@ class LLMService:
                     except (ValueError, TypeError, KeyError) as parse_err:
                         raise lp.ProviderError(lp.RESPUESTA_INVALIDA, f"respuesta malformada: {parse_err}")
             except lp.ProviderError as error:
-                await self._record_failure(provider, error)
+                await self._record_failure(provider, error, versions[provider.id])
                 attempts.append({
                     "proveedor": provider.id,
                     "resultado": pause_type(error),
@@ -418,11 +458,11 @@ class LLMService:
                 continue
             except Exception as unexpected:  # nunca dejar caer al gatillo
                 error = lp.ProviderError(lp.RESPUESTA_INVALIDA, f"error inesperado: {unexpected.__class__.__name__}")
-                await self._record_failure(provider, error)
+                await self._record_failure(provider, error, versions[provider.id])
                 attempts.append({"proveedor": provider.id, "resultado": lp.RESPUESTA_INVALIDA})
                 continue
 
-            await self._record_success(provider, purpose)
+            await self._record_success(provider, purpose, versions[provider.id])
             attempts.append({"proveedor": provider.id, "resultado": "ok"})
             return ChainResult(
                 ok=True, text=reply.text, data=data, provider=provider.id,
@@ -433,26 +473,27 @@ class LLMService:
 
     async def check_provider(self, provider_id: str) -> Dict[str, Any]:
         """Botón «Probar»: comprueba clave y modelo sin generar texto."""
-        provider = next((p for p in self._providers if p.id == provider_id), None)
+        provider = next((replace(p) for p in self._providers if p.id == provider_id), None)
         if provider is None:
             return {"ok": False, "tipo": lp.RECHAZADA, "mensaje": "Proveedor desconocido."}
         if not provider.api_key:
             return {"ok": False, "tipo": "sin_clave", "mensaje": "Primero guarda una clave para este proveedor."}
+        version = self._config_version[provider.id]
         try:
             await lp.check_key(self._http(), provider.id, provider.api_key, provider.model, timeout=self.CHECK_TIMEOUT)
         except lp.ProviderError as error:
             kind = pause_type(error)
             if error.kind in CONFIG_PAUSE_TYPES:
-                await self._record_failure(provider, error)
+                await self._record_failure(provider, error, version)
             return {
                 "ok": False,
                 "tipo": kind,
                 "mensaje": f"{PAUSE_LABELS.get(kind, 'Error')}: {lp.sanitize(error.message, provider.api_key)}",
             }
         health = self._health[provider.id]
-        if health.pause_type in CONFIG_PAUSE_TYPES:
+        if self._is_current(provider, version) and health.pause_type in CONFIG_PAUSE_TYPES:
             self.clear_pause(provider.id)
-            await self._save_pause(provider.id, self._health[provider.id])
+            await self._save_pause(provider, self._health[provider.id])
         return {
             "ok": True,
             "tipo": "ok",

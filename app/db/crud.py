@@ -513,12 +513,24 @@ async def save_provider_pause(
     pausa_hasta: float,
     pausa_tipo: str,
     pausa_detalle: str,
-    db_path: str | None = None
+    db_path: str | None = None,
+    *,
+    api_key: Optional[str] = None,
+    modelo: Optional[str] = None,
 ) -> None:
-    """Persiste la pausa de un proveedor (hora de reloj en epoch) para respetarla tras reiniciar."""
+    """Persiste la pausa de un proveedor (hora de reloj en epoch) para respetarla tras reiniciar.
+
+    Con `api_key`/`modelo` solo se escribe si la fila sigue teniendo esa clave y ese modelo: el
+    resultado de una petición que salió con la clave anterior no pausa la que se acaba de guardar.
+    """
+    sql = "UPDATE Proveedores_IA SET pausa_hasta = ?, pausa_tipo = ?, pausa_detalle = ? WHERE proveedor = ?"
+    params: list = [float(pausa_hasta), pausa_tipo or "", (pausa_detalle or "")[:300], provider_id]
+    if api_key is not None:
+        sql += " AND COALESCE(api_key, '') = ?"
+        params.append(api_key)
+    if modelo is not None:
+        sql += " AND COALESCE(modelo, '') = ?"
+        params.append(modelo)
     async with get_db_connection(db_path) as db:
-        await db.execute(
-            "UPDATE Proveedores_IA SET pausa_hasta = ?, pausa_tipo = ?, pausa_detalle = ? WHERE proveedor = ?;",
-            (float(pausa_hasta), pausa_tipo or "", (pausa_detalle or "")[:300], provider_id),
-        )
+        await db.execute(sql + ";", params)
         await db.commit()

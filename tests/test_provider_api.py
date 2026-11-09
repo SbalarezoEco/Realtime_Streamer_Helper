@@ -162,7 +162,7 @@ async def test_pause_persists_across_restart(db_file):
     llm = app.state.llm_service
     fake = FakeProviders({"groq": error(429, "Weekly limit reached", headers={"retry-after": "7200"})})
     llm._transport = fake.transport()
-    llm.set_pause_persistence(lambda pid, until, kind, detail: save_provider_pause(pid, until, kind, detail, db_file))
+    llm.set_pause_persistence(lambda pid, until, kind, detail, **guard: save_provider_pause(pid, until, kind, detail, db_file, **guard))
     async with await _client(app) as client:
         await client.patch("/api/config/providers/groq", json={"api_key": SECRET})
         await client.put("/api/config/providers/order", json={"orden": ["groq", "gemini", "claude", "openai"]})

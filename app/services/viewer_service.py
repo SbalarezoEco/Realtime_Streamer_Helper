@@ -5,7 +5,8 @@ Fuente: el mismo endpoint interno que usa la página de YouTube para refrescar e
 - En directo con contador visible  -> número real.
 - En directo con contador oculto   -> sin número (se avisa en el panel).
 - Directo terminado / aún no empieza -> sin número (el total de visualizaciones NO se usa).
-- Error de red o formato inesperado -> se conserva el último valor del mismo video y se avisa.
+  Oculto, terminado y no disponible ponen el contador a 0 (modo solo) aunque sea el mismo video.
+- Error de red -> se conserva el último valor del mismo video y se avisa (fallo transitorio).
 """
 
 import asyncio
@@ -38,10 +39,10 @@ def parse_viewer_payload(data: Dict[str, Any]) -> Tuple[Optional[int], str, str]
             renderer = ((viewership.get("viewCount") or {}).get("videoViewCountRenderer")) or {}
             break
     if renderer is None:
-        return None, "no_disponible", "YouTube no devolvió el contador (video privado, borrado o ID incorrecto)."
+        return None, "no_disponible", "YouTube no devolvió el contador (video privado, borrado o ID incorrecto). Se usa el modo solo."
 
     if renderer.get("isLive") is not True:
-        return None, "terminado", "El video no está en directo (terminó o todavía no empieza)."
+        return None, "terminado", "El video no está en directo (terminó o todavía no empieza). Se usa el modo solo."
 
     raw = str(renderer.get("originalViewCount") or "").strip()
     if raw.isdigit():

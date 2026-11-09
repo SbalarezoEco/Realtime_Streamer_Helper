@@ -1,7 +1,8 @@
 """Dual Trigger Service monitoring chat and vocal silence to fire LLM suggestions."""
 
 import asyncio
-from typing import Optional, Dict, Any
+import time
+from typing import Optional, Dict, Any, Set, Tuple
 from app.core.logging_config import logger
 from app.core.llm_catalog import PROVIDERS
 from app.core.state import AppStateManager
@@ -44,7 +45,18 @@ class TriggerService:
         self._task: Optional[asyncio.Task] = None
         self._running: bool = False
         self._refill_task: Optional[asyncio.Task] = None
-        self.language: str = "es"
+        # (generación, categoría, idioma) con los que se pidió el lote en curso
+        self._refill_context: Optional[Tuple[int, str, str]] = None
+        # Lotes pedidos con un contexto anterior: siguen hasta terminar, pero su resultado se descarta
+        self._stale_refills: Set[asyncio.Task] = set()
+
+    @property
+    def language(self) -> str:
+        return self.state.suggestion_language
+
+    @language.setter
+    def language(self, value: str) -> None:
+        self.state.set_suggestion_context(None, value)
 
     @property
     def ws_manager(self):
@@ -68,8 +80,7 @@ class TriggerService:
         # Precalentar el búfer con IA sin bloquear el arranque de la sesión
         try:
             config = await get_user_config(self.db_path)
-            self.language = config.idioma
-            self.state.stream_category = config.categoria_stream or self.state.stream_category
+            self.state.set_suggestion_context(config.categoria_stream, config.idioma)
         except Exception as cfg_err:
             logger.debug(f"No se pudo leer la configuración al iniciar el gatillo: {cfg_err}")
         self.ensure_refill()
@@ -91,6 +102,10 @@ class TriggerService:
             except (asyncio.CancelledError, Exception):
                 pass
         self._refill_task = None
+        self._refill_context = None
+        for stale in list(self._stale_refills):
+            stale.cancel()
+        self._stale_refills.clear()
         logger.info("TriggerService detenido.")
 
     # ------------------------------------------------------------------ búfer de IA
@@ -98,21 +113,49 @@ class TriggerService:
     def is_refilling(self) -> bool:
         return self._refill_task is not None and not self._refill_task.done()
 
+    def _current_context(self) -> Tuple[int, str, str]:
+        return (
+            self.state.buffer_generation,
+            self.state.stream_category or "gaming_general",
+            self.state.suggestion_language,
+        )
+
     def ensure_refill(self) -> Optional[asyncio.Task]:
-        """Pide un lote nuevo en segundo plano si hay IA disponible y no hay otro en curso."""
+        """Pide un lote nuevo en segundo plano si hay IA disponible y no hay otro vigente en curso.
+
+        Si el lote en curso se pidió para otra categoría/idioma, se deja terminar (su resultado se
+        descartará) y se pide otro con el contexto actual.
+        """
+        context = self._current_context()
         if self.is_refilling:
-            return self._refill_task
+            if self._refill_context == context:
+                return self._refill_task
+            stale = self._refill_task
+            self._stale_refills.add(stale)
+            stale.add_done_callback(self._stale_refills.discard)
+            self._refill_task = None
         if not self.llm_service.has_available_provider():
             return None
+        generation, category, language = context
+        self._refill_context = context
         self._refill_task = asyncio.create_task(self._refill_buffer(
-            category=self.state.stream_category or "gaming_general",
+            category=category,
             stream_title=self.state.stream_title,
-            language=self.language,
+            language=language,
+            generation=generation,
         ))
         return self._refill_task
 
-    async def _refill_buffer(self, category: str, stream_title: str, language: str) -> bool:
-        """Pide un lote a la cola de IA y lo guarda en el búfer y en la caché SQLite."""
+    async def _refill_buffer(
+        self, category: str, stream_title: str, language: str, generation: Optional[int] = None
+    ) -> bool:
+        """Pide un lote a la cola de IA y lo guarda en el búfer y en la caché SQLite.
+
+        Si mientras se generaba cambió la categoría o el idioma, el lote se descarta entero
+        (ni búfer ni caché): OBS no debe recibir sugerencias del contexto anterior.
+        """
+        if generation is None:
+            generation = self.state.buffer_generation
         try:
             recent_chat = self.state.get_sliding_window()
             batch = await self.llm_service.generate_suggestion_batch(
@@ -125,6 +168,13 @@ class TriggerService:
             rompehielos = batch.get("rompehielos") or []
             if batch.get("error") or not (anclas or rompehielos):
                 logger.info(f"Lote de IA no disponible ({batch.get('error') or 'vacío'}). Se usa el respaldo local.")
+                return False
+            if not self.state.is_buffer_context_current(generation, category, language):
+                logger.info(
+                    f"Lote de IA descartado: se pidió para «{category}» en «{language}» y la categoría "
+                    f"o el idioma cambiaron mientras se generaba."
+                )
+                await self._notify_ai_status()
                 return False
 
             proveedor = batch.get("proveedor") or ""
@@ -189,7 +239,7 @@ class TriggerService:
 
                 if should_fire:
                     logger.info("¡Gatillo Dual activado! Inactividad detectada en chat y voz.")
-                    self.state.stream_category = config.categoria_stream or self.state.stream_category
+                    self.state.set_suggestion_context(config.categoria_stream, config.idioma)
                     await self.fire_trigger(language=config.idioma)
 
         except asyncio.CancelledError:
@@ -199,7 +249,7 @@ class TriggerService:
 
     async def fire_trigger(
         self,
-        language: str = "es",
+        language: Optional[str] = None,
         is_manual: bool = False
     ) -> Optional[Dict[str, Any]]:
         """Ejecuta la generación y emisión de una sugerencia hacia OBS con salvaguarda en 5 capas."""
@@ -214,7 +264,7 @@ class TriggerService:
         category = getattr(self.state, "stream_category", "gaming_general") or "gaming_general"
         stream_title = getattr(self.state, "stream_title", "")
 
-        self.language = language or self.language
+        self.state.set_suggestion_context(None, language)
         suggestion_text = ""
         tokens_used = 0
         fuente = ""
@@ -311,6 +361,15 @@ class TriggerService:
             "proveedor": proveedor,
             "proveedor_nombre": PROVIDERS[proveedor].nombre if proveedor in PROVIDERS else None,
             "modelo": modelo
+        }
+
+        # Origen de la última sugerencia EMITIDA (el panel lo muestra aparte del último lote generado)
+        self.state.last_emitted_origin = {
+            "fuente": fuente,
+            "proveedor": proveedor,
+            "nombre": event_payload["proveedor_nombre"],
+            "modelo": modelo,
+            "hora": round(time.time(), 1),
         }
 
         # 5. Emitir al widget de OBS Studio solo lo que necesita mostrar

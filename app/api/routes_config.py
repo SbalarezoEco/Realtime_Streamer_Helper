@@ -133,12 +133,13 @@ async def update_configuration(payload: UpdateConfigRequest, request: Request):
     # 1. Actualizar en SQLite
     updated_config = await update_user_config(updates) if updates else previous
 
-    # 2. Si cambió la categoría o el idioma, el búfer de IA ya no aplica
+    # 2. Si cambió la categoría o el idioma, el búfer de IA ya no aplica: se vacía y los lotes
+    #    que se estén generando con el contexto anterior se descartarán al llegar.
     state = getattr(request.app.state, "manager", None)
     if state is not None:
-        if updated_config.categoria_stream != previous.categoria_stream or updated_config.idioma != previous.idioma:
+        changed = updated_config.categoria_stream != previous.categoria_stream or updated_config.idioma != previous.idioma
+        if not state.set_suggestion_context(updated_config.categoria_stream, updated_config.idioma) and changed:
             state.clear_suggestion_buffer()
-        state.stream_category = updated_config.categoria_stream
 
     # 3. Sincronizar dispositivo y umbral de audio si cambiaron
     if hasattr(request.app.state, "audio_service"):
@@ -279,6 +280,9 @@ async def calculate_fuel_meter(request: Request):
         "proveedores_en_pausa": [
             {"id": p["id"], "nombre": p["nombre"], **(p["pausa"] or {})} for p in en_pausa
         ],
-        "ultima_respuesta": resumen["ultima_respuesta"],
+        # Dos orígenes distintos: lo último que vio OBS (puede venir de caché o semilla) y lo
+        # último que generó la IA (un lote del búfer o el informe post-stream).
+        "ultima_sugerencia": getattr(state, "last_emitted_origin", None) if state else None,
+        "ultima_generacion": resumen["ultima_respuesta"],
         "buffer_counts": buffer_counts,
     }

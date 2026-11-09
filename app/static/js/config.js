@@ -24,6 +24,7 @@
     // Fuel Meter
     const fuelActiveProviderEl = document.getElementById('fuel-active-provider');
     const lastSuggestionOriginEl = document.getElementById('last-suggestion-origin');
+    const lastGenerationOriginEl = document.getElementById('last-generation-origin');
     const fuelPausedList = document.getElementById('fuel-paused-list');
     const fuelModeBadge = document.getElementById('fuel-mode-badge');
     const fuelBarFill = document.getElementById('fuel-bar-fill');
@@ -138,6 +139,22 @@
         return `${name} · ${origin.modelo || ''}`.trim();
     }
 
+    // Origen de una sugerencia EMITIDA: IA (proveedor), caché local o banco semilla
+    function describeEmission(emission) {
+        if (!emission) return null;
+        const ai = describeOrigin(emission);
+        if (ai) return ai;
+        if (emission.fuente === 'sqlite_cache') return 'caché local';
+        if (emission.fuente === 'seed_bank_offline') return 'banco semilla';
+        return 'IA (búfer)';
+    }
+
+    function renderLastSuggestion(emission) {
+        const text = describeEmission(emission);
+        if (!lastSuggestionOriginEl || !text) return;
+        lastSuggestionOriginEl.textContent = `${text} (${formatAgo(emission.hora) || 'ahora'})`;
+    }
+
     /**
      * Actualiza la interfaz del medidor de combustible y salvaguarda
      */
@@ -162,8 +179,12 @@
                 fuelModeBadge.textContent = data.estado_combustible || 'Cola de respaldo de IA';
             }
 
-            if (lastSuggestionOriginEl && data.ultima_respuesta) {
-                lastSuggestionOriginEl.textContent = `${describeOrigin(data.ultima_respuesta)} (${formatAgo(data.ultima_respuesta.hora)})`;
+            // Última sugerencia mostrada en OBS y último lote/informe generado: orígenes separados
+            renderLastSuggestion(data.ultima_sugerencia);
+            if (lastGenerationOriginEl && data.ultima_generacion && data.ultima_generacion.proveedor) {
+                const uso = data.ultima_generacion.uso === 'informe' ? 'informe' : 'lote';
+                lastGenerationOriginEl.textContent =
+                    `${describeOrigin(data.ultima_generacion)} · ${uso} (${formatAgo(data.ultima_generacion.hora)})`;
             }
 
             if (fuelBarFill) {
@@ -832,11 +853,12 @@
 
         // 5. Sugerencia emitida al widget
         if (data.event === 'nueva_sugerencia') {
-            const origin = data.proveedor_nombre
-                ? `${data.proveedor_nombre} (${data.modelo})`
-                : (data.fuente === 'sqlite_cache' ? 'caché local' : 'banco semilla');
+            const origin = describeEmission({
+                fuente: data.fuente, proveedor: data.proveedor,
+                nombre: data.proveedor_nombre, modelo: data.modelo
+            });
             if (lastSuggestionOriginEl) {
-                lastSuggestionOriginEl.textContent = `${origin} · ahora`;
+                lastSuggestionOriginEl.textContent = `${origin} (ahora)`;
             }
             showToast(`Sugerencia #${data.id} de ${origin}: ${data.texto}`, 'info');
             refreshFuelMeter();
