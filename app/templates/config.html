@@ -50,30 +50,31 @@
         <section class="card" style="grid-column: 1 / -1;">
             <div class="card-header-line">
                 <h2 class="card-title">⛽ Medidor de Combustible de IA</h2>
-                <span class="badge" style="background: rgba(139, 92, 246, 0.2); color: #C084FC;">Google Gemini Free Tier</span>
+                <span id="fuel-mode-badge" class="badge" style="background: rgba(139, 92, 246, 0.2); color: #C084FC;">Cola de respaldo de IA</span>
             </div>
 
             <div class="fuel-meter-container">
                 <div class="fuel-stats">
                     <div>
-                        <div class="fuel-label">TIEMPO ESTIMADO RESTANTE HOY</div>
-                        <div id="fuel-hours" class="fuel-hours">~24.0h</div>
+                        <div class="fuel-label">IA QUE RESPONDE AHORA</div>
+                        <div id="fuel-active-provider" class="fuel-hours">Comprobando...</div>
                     </div>
                     <div style="text-align: right;">
-                        <div class="fuel-label">ESTADO DE CUOTA</div>
-                        <div style="font-weight: 700; color: #10B981;">Nivel Óptimo</div>
+                        <div class="fuel-label">ÚLTIMA SUGERENCIA GENERADA POR</div>
+                        <div id="last-suggestion-origin" style="font-weight: 700; color: #10B981;">Todavía ninguna</div>
                     </div>
                 </div>
 
-                <div class="progress-track">
-                    <div id="fuel-bar-fill" class="progress-fill" style="width: 100%;"></div>
+                <div class="progress-track" title="Proveedores disponibles sobre proveedores con clave">
+                    <div id="fuel-bar-fill" class="progress-fill" style="width: 0%;"></div>
                 </div>
 
                 <div id="fuel-quota-details" class="fuel-label">
                     Calculando parámetros de inactividad...
                 </div>
+                <ul id="fuel-paused-list" class="paused-list"></ul>
                 <div id="fuel-safeguard-badge" style="margin-top: 10px; font-size: 0.85rem; color: #38BDF8; font-weight: 600; display: flex; align-items: center; gap: 6px;">
-                    🛡️ Salvaguarda 5 Capas: <span id="safeguard-status-text" style="color: #F8FAFC;">Iniciando sistema...</span>
+                    🛡️ Salvaguarda: <span id="safeguard-status-text" style="color: #F8FAFC;">Iniciando sistema...</span>
                     <span id="buffer-count-badge" class="badge" style="background: rgba(56, 189, 248, 0.2); color: #38BDF8; margin-left: auto;">Búfer: 0 anclas / 0 rompehielos</span>
                 </div>
             </div>
@@ -91,15 +92,18 @@
             <div class="form-group">
                 <label class="form-label" for="yt-url-input">
                     URL o ID de la Transmisión
-                    <span id="viewer-count-badge" style="color: var(--secondary);">0 Espectadores</span>
+                    <span class="viewer-box">
+                        <span id="viewer-count-badge" style="color: var(--secondary);">👥 Conecta un directo</span>
+                        <span id="audience-mode-pill" class="mode-pill mode-solo" title="Con 0 o 1 espectadores se sugieren anclas narrativas; con 2 o más, rompehielos">Modo solo</span>
+                    </span>
                 </label>
                 <div class="input-with-button">
                     <input type="text" id="yt-url-input" class="form-control" placeholder="https://youtube.com/live/dQw4w9WgXcQ">
                     <button id="btn-connect-chat" class="btn btn-primary">Conectar</button>
                     <button id="btn-disconnect-chat" class="btn btn-secondary" disabled>Desconectar</button>
                 </div>
-                <small style="color: var(--text-muted); font-size: 0.78rem;">
-                    Ingesta de chat local sin consumir cuotas de pago de la API de YouTube.
+                <small id="viewer-freshness" class="viewer-freshness">
+                    Chat y espectadores se leen sin clave ni cuota de la API de YouTube.
                 </small>
             </div>
 
@@ -222,40 +226,44 @@
             </button>
         </section>
 
-        <!-- Card: API Key de Google Gemini -->
+        <!-- Card: Calibración del Widget en OBS -->
         <section class="card">
             <div class="card-header-line">
-                <h2 class="card-title">🔑 Google Gemini API</h2>
+                <h2 class="card-title">🧪 Calibración del Widget en OBS</h2>
+            </div>
+            <p style="color: var(--text-muted); font-size: 0.85rem; line-height: 1.5; margin-bottom: 12px;">
+                Envía un texto de prueba al Browser Source para comprobar tamaño, contraste y sonido.
+            </p>
+            <div style="display: flex; gap: 8px;">
+                <select id="test-type-select" class="form-control" style="width: 140px;">
+                    <option value="rompehielos">Rompehielos</option>
+                    <option value="ancla_narrativa">Ancla Narrativa</option>
+                    <option value="trivia">Trivia</option>
+                </select>
+                <input type="text" id="test-text-input" class="form-control" placeholder="Texto de prueba para OBS...">
+                <button id="btn-send-test-widget" class="btn btn-secondary">Probar</button>
+            </div>
+        </section>
+
+        <!-- Card: Proveedores de IA (cola de respaldo ordenable) -->
+        <section class="card" style="grid-column: 1 / -1;">
+            <div class="card-header-line">
+                <h2 class="card-title">🔑 Proveedores de IA y orden de respaldo</h2>
                 <div id="key-status-badge" class="status-pill status-inactive">
                     <span class="status-dot"></span> Verificando...
                 </div>
             </div>
-
-            <div class="form-group">
-                <label class="form-label" for="gemini-api-key">Gemini Flash API Key</label>
-                <div class="input-with-button">
-                    <input type="password" id="gemini-api-key" class="form-control" placeholder="AIzaSy...">
-                    <button id="btn-toggle-key" class="btn btn-secondary" title="Mostrar/Ocultar clave">👁</button>
-                    <button id="btn-save-key" class="btn btn-primary">Guardar</button>
-                </div>
-                <small style="color: var(--text-muted); font-size: 0.8rem;">
-                    Obtén tu clave gratuita en <a href="https://aistudio.google.com/" target="_blank" style="color: var(--secondary); text-decoration: none;">Google AI Studio</a> (Free Tier: 15 RPM / 1500 RPD).
-                </small>
-            </div>
-
-            <!-- Herramienta de Calibración de OBS -->
-            <div style="border-top: 1px solid var(--card-border); padding-top: 16px; margin-top: 4px;">
-                <label class="form-label">🧪 Calibración del Widget en OBS Studio</label>
-                <div style="display: flex; gap: 8px; margin-top: 8px;">
-                    <select id="test-type-select" class="form-control" style="width: 140px;">
-                        <option value="rompehielos">Rompehielos</option>
-                        <option value="ancla_narrativa">Ancla Narrativa</option>
-                        <option value="trivia">Trivia</option>
-                    </select>
-                    <input type="text" id="test-text-input" class="form-control" placeholder="Texto de prueba para OBS...">
-                    <button id="btn-send-test-widget" class="btn btn-secondary">Probar</button>
-                </div>
-            </div>
+            <p style="color: var(--text-muted); font-size: 0.86rem; line-height: 1.5; margin-bottom: 12px;">
+                Arrastra las tarjetas (⠿) o usa las flechas para cambiar el orden: se usa la primera disponible y, si falla
+                por tráfico elevado, cuota de 5 h, cuota semanal o falta de saldo, responde la siguiente. El orden se guarda al soltar.
+                Si todas fallan, OBS sigue recibiendo sugerencias de la caché local y del banco semilla.
+            </p>
+            <ol id="provider-queue" class="provider-queue" aria-label="Orden de los proveedores de IA">
+                <li class="provider-loading">Cargando proveedores...</li>
+            </ol>
+            <small style="color: var(--text-muted); font-size: 0.78rem; display: block; margin-top: 10px;">
+                Las claves se guardan solo en este equipo (SQLite local) y nunca se vuelven a mostrar. «Probar» comprueba la clave y el modelo sin generar texto, así que no gasta cuota.
+            </small>
         </section>
 
         <!-- Card: Herramientas de Demostración en Vivo (Para Grabación de Video) -->
@@ -292,7 +300,7 @@
                 </button>
             </div>
             <p style="color: var(--text-muted); font-size: 0.88rem; line-height: 1.5;">
-                Al terminar tu directo, presiona <strong>Analizar Sesión Post-Stream</strong> para que Gemini Flash extraiga toda la información de la sesión desde SQLite (mensajes, espectadores, tasa de aceptación de sugerencias) y genere un informe ejecutivo con insights de retención y consejos para tu próxima transmisión.
+                Al terminar tu directo, presiona <strong>Analizar Sesión Post-Stream</strong> para que la IA (en el mismo orden de respaldo) extraiga toda la información de la sesión desde SQLite (mensajes, espectadores, tasa de aceptación de sugerencias) y genere un informe ejecutivo con insights de retención y consejos para tu próxima transmisión.
             </p>
         </section>
 

@@ -15,8 +15,11 @@ def test_get_input_devices_enumeration():
         {"name": "Cable Virtual Voicemeeter", "max_input_channels": 1, "default_samplerate": 44100},
     ]
 
-    with patch("sounddevice.query_devices", return_value=mock_devices):
-        with patch("sounddevice.default.device", [0, 1]):
+    fake_sd = MagicMock()
+    fake_sd.query_devices.return_value = mock_devices
+    fake_sd.default.device = [0, 1]
+    with patch("app.services.audio_service.sd", fake_sd):
+        if True:
             devices = get_input_devices()
             assert len(devices) == 2
             assert devices[0]["name"] == "Micrófono USB HyperX"
@@ -62,7 +65,9 @@ async def test_audio_service_start_and_stop_mocked():
     mock_stream = MagicMock()
     mock_stream.active = True
 
-    with patch("sounddevice.InputStream", return_value=mock_stream):
+    fake_sd = MagicMock()
+    fake_sd.InputStream.return_value = mock_stream
+    with patch("app.services.audio_service.sd", fake_sd):
         start_res = await service.start(device_id=1, threshold=0.02)
         assert start_res["success"] is True
         assert service.is_running is True
@@ -72,3 +77,19 @@ async def test_audio_service_start_and_stop_mocked():
         assert stop_res["success"] is True
         assert service.is_running is False
         assert state.is_mic_active is False
+
+
+@pytest.mark.asyncio
+async def test_audio_service_without_portaudio_explains_instead_of_crashing():
+    """Sin PortAudio (Linux sin libportaudio2) la app no se cae: lista vacía y mensaje claro."""
+    state = AppStateManager()
+    service = AudioService(state_manager=state)
+
+    with patch("app.services.audio_service.sd", None):
+        assert get_input_devices() == []
+        result = await service.start(device_id=None, threshold=0.02)
+
+    assert result["success"] is False
+    assert "PortAudio" in result["message"]
+    assert "libportaudio2" in result["message"]
+    assert state.is_mic_active is False

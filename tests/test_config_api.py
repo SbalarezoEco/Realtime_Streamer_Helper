@@ -74,8 +74,11 @@ async def test_audio_devices_and_fuel_meter_api():
         assert fuel_res.status_code == 200
         fuel_data = fuel_res.json()
         assert "intervalo_minimo_entre_sugerencias_segundos" in fuel_data
-        assert "horas_asistencia_diaria_estimadas" in fuel_data
-        assert fuel_data["horas_asistencia_diaria_estimadas"] > 0
+        assert "llamadas_ia_por_hora_estimadas" in fuel_data
+        assert fuel_data["llamadas_ia_por_hora_estimadas"] > 0
+        # Ya no se asume una cuota fija gratuita de Gemini
+        assert "limite_diario_solicitudes" not in fuel_data
+        assert "modo_salvaguarda" in fuel_data
 
 
 @pytest.mark.asyncio
@@ -112,3 +115,18 @@ async def test_manual_trigger_and_post_stream_analysis_api():
 
         # 4. Detener sesión para liberar recursos
         await client.post("/api/stream/session/stop")
+
+
+@pytest.mark.asyncio
+async def test_stream_category_is_saved_and_clears_ai_buffer():
+    """La categoría del stream se guarda, se relee y vacía el búfer de IA (ya no aplica)."""
+    await init_db(TEST_CONFIG_API_DB)
+    app = create_app()
+    app.state.manager.add_buffered_suggestions("ancla_narrativa", ["Idea de otra categoría"], proveedor="groq")
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        res = await client.put("/api/config", json={"categoria_stream": "gaming_story"})
+        assert res.json()["config"]["categoria_stream"] == "gaming_story"
+        assert (await client.get("/api/config")).json()["config"]["categoria_stream"] == "gaming_story"
+    assert app.state.manager.stream_category == "gaming_story"
+    assert app.state.manager.get_buffer_counts()["ancla_narrativa"] == 0

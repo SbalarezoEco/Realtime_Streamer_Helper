@@ -73,7 +73,7 @@ async def test_full_streamer_workflow_journey():
         assert res_fuel.status_code == 200
         fuel_data = res_fuel.json()
         assert fuel_data["intervalo_minimo_entre_sugerencias_segundos"] == 75
-        assert fuel_data["horas_asistencia_diaria_estimadas"] > 0
+        assert fuel_data["llamadas_ia_por_hora_estimadas"] > 0
 
         # PASO 4: Streamer calibra OBS Studio con una sugerencia de prueba
         res_test_widget = await client.post(

@@ -1,18 +1,50 @@
-"""Configuration and Audio Devices API routes."""
+"""Configuration, AI provider queue and Audio Devices API routes."""
 
-from typing import Optional, Dict, Any
-from pydantic import BaseModel, Field
+import asyncio
+from typing import Optional, List, Dict, Any
+from pydantic import BaseModel, Field, field_validator
 from fastapi import APIRouter, Request, HTTPException
 
-from app.db.crud import get_user_config, update_user_config
-from app.services.audio_service import get_input_devices
+from app.core.llm_catalog import PROVIDERS, is_valid_model
+from app.db.crud import (
+    get_user_config,
+    update_user_config,
+    get_provider_configs,
+    save_provider_order,
+    update_provider_config,
+)
+from app.services.audio_service import get_input_devices, is_audio_backend_available, PORTAUDIO_HELP
 from app.core.logging_config import logger
 
 router = APIRouter(prefix="/api/config", tags=["Configuration"])
 
+# Serializa los cambios de la cola de IA (dos pestañas guardando a la vez no se pisan a medias)
+_provider_lock = asyncio.Lock()
+
+# Campos que nunca se devuelven al navegador
+SECRET_FIELDS = {"api_key"}
+
+
+def _public_config(config) -> Dict[str, Any]:
+    data = config.model_dump()
+    for key in SECRET_FIELDS:
+        data.pop(key, None)
+    return data
+
+
+def _clean_key(value: Optional[str]) -> Optional[str]:
+    if value is None:
+        return None
+    cleaned = str(value).strip()
+    if any(ch.isspace() for ch in cleaned):
+        raise ValueError("La clave no puede tener espacios en medio. Cópiala de nuevo.")
+    if cleaned and not 10 <= len(cleaned) <= 300:
+        raise ValueError("La clave no tiene un largo válido. Cópiala de nuevo.")
+    return cleaned
+
 
 class UpdateConfigRequest(BaseModel):
-    api_key: Optional[str] = Field(None, description="Clave API de Google Gemini")
+    api_key: Optional[str] = Field(None, description="(Compatibilidad) Clave API de Google Gemini")
     tiempo_inactividad_chat: Optional[int] = Field(None, ge=5, le=3600)
     tiempo_inactividad_voz: Optional[int] = Field(None, ge=3, le=600)
     cooldown_segundos: Optional[int] = Field(None, ge=10, le=1800)
@@ -21,23 +53,64 @@ class UpdateConfigRequest(BaseModel):
     audio_device_id: Optional[str] = None
     umbral_ruido: Optional[float] = Field(None, ge=0.0001, le=1.0)
     idioma: Optional[str] = None
+    categoria_stream: Optional[str] = None
     auto_finalizar_stream: Optional[bool] = None
     sonido_notificacion: Optional[bool] = None
 
+    @field_validator("api_key")
+    @classmethod
+    def validate_key(cls, v):
+        return _clean_key(v)
+
+
+class ProviderOrderRequest(BaseModel):
+    orden: List[str] = Field(..., description="Los 4 proveedores en el orden deseado, sin repetir")
+
+
+class ProviderUpdateRequest(BaseModel):
+    habilitado: Optional[bool] = None
+    modelo: Optional[str] = None
+    api_key: Optional[str] = Field(None, description="Nueva clave (se guarda, nunca se devuelve)")
+    borrar_clave: Optional[bool] = False
+
+    @field_validator("api_key")
+    @classmethod
+    def validate_key(cls, v):
+        return _clean_key(v)
+
+
+async def _sync_router(request: Request) -> None:
+    """Recarga la cola de IA en memoria desde SQLite (una sola asignación atómica)."""
+    llm_service = getattr(request.app.state, "llm_service", None)
+    if llm_service is None:
+        return
+    try:
+        configs = await get_provider_configs()
+    except Exception as exc:
+        logger.warning(f"No se pudo leer la cola de IA desde SQLite: {exc}")
+        return
+    if configs:
+        llm_service.apply_saved_configs(configs, restore_pauses=True)
+
+
+def _providers_payload(request: Request) -> Dict[str, Any]:
+    llm_service = request.app.state.llm_service
+    return {
+        "proveedores": llm_service.provider_status(),
+        "orden": llm_service.get_order(),
+        "resumen": llm_service.summary(),
+    }
+
 
 @router.get("")
-async def get_configuration():
-    """Obtiene la configuración activa del usuario."""
+async def get_configuration(request: Request):
+    """Obtiene la configuración activa del usuario (sin claves)."""
     config = await get_user_config()
-    # Enmascarar la API key por seguridad en la visualización
-    masked_key = ""
-    if config.api_key:
-        masked_key = config.api_key[:4] + "..." + config.api_key[-4:] if len(config.api_key) > 8 else "***"
-
+    providers = await get_provider_configs()
     return {
-        "config": config.model_dump() if hasattr(config, "model_dump") else config.dict(),
-        "masked_api_key": masked_key,
-        "has_api_key": bool(config.api_key)
+        "config": _public_config(config),
+        "has_api_key": any(p.api_key for p in providers),
+        "proveedores_con_clave": [p.proveedor for p in providers if p.api_key],
     }
 
 
@@ -48,12 +121,24 @@ async def update_configuration(payload: UpdateConfigRequest, request: Request):
     if not updates:
         return {"success": True, "message": "Sin cambios que aplicar."}
 
-    # 1. Actualizar en SQLite
-    updated_config = await update_user_config(updates)
+    # Compatibilidad: api_key suelta = clave de Gemini, guardada en la cola de proveedores
+    legacy_key = updates.pop("api_key", None)
+    if legacy_key:  # vacío = sin cambios (para borrar una clave está «Quitar clave»)
+        async with _provider_lock:
+            await update_provider_config("gemini", {"api_key": legacy_key})
+            await _sync_router(request)
 
-    # 2. Sincronizar API Key en LLMService si se proporcionó
-    if "api_key" in updates and hasattr(request.app.state, "llm_service"):
-        request.app.state.llm_service.update_api_key(updates["api_key"])
+    previous = await get_user_config()
+
+    # 1. Actualizar en SQLite
+    updated_config = await update_user_config(updates) if updates else previous
+
+    # 2. Si cambió la categoría o el idioma, el búfer de IA ya no aplica
+    state = getattr(request.app.state, "manager", None)
+    if state is not None:
+        if updated_config.categoria_stream != previous.categoria_stream or updated_config.idioma != previous.idioma:
+            state.clear_suggestion_buffer()
+        state.stream_category = updated_config.categoria_stream
 
     # 3. Sincronizar dispositivo y umbral de audio si cambiaron
     if hasattr(request.app.state, "audio_service"):
@@ -70,8 +155,70 @@ async def update_configuration(payload: UpdateConfigRequest, request: Request):
     return {
         "success": True,
         "message": "Configuración guardada exitosamente.",
-        "config": updated_config.model_dump() if hasattr(updated_config, "model_dump") else updated_config.dict()
+        "config": _public_config(updated_config)
     }
+
+
+# ==============================================================================
+# Cola de proveedores de IA
+# ==============================================================================
+
+@router.get("/providers")
+async def list_providers(request: Request):
+    """Proveedores en orden, con su estado (listo, sin clave, desactivado, en pausa). Sin claves."""
+    await _sync_router(request)
+    return _providers_payload(request)
+
+
+@router.put("/providers/order")
+async def update_provider_order(payload: ProviderOrderRequest, request: Request):
+    """Guarda el nuevo orden de la cola (los 4 proveedores, sin repetir) de forma atómica."""
+    async with _provider_lock:
+        try:
+            await save_provider_order(payload.orden)
+        except ValueError as err:
+            raise HTTPException(status_code=422, detail=str(err))
+        await _sync_router(request)
+    logger.info(f"Nuevo orden de IA: {' → '.join(payload.orden)}")
+    return {"success": True, **_providers_payload(request)}
+
+
+@router.patch("/providers/{provider_id}")
+async def update_provider(provider_id: str, payload: ProviderUpdateRequest, request: Request):
+    """Cambia clave, modelo o interruptor de un proveedor."""
+    if provider_id not in PROVIDERS:
+        raise HTTPException(status_code=404, detail="Proveedor desconocido.")
+    updates: Dict[str, Any] = {}
+    if payload.habilitado is not None:
+        updates["habilitado"] = payload.habilitado
+    if payload.modelo is not None:
+        if not is_valid_model(provider_id, payload.modelo):
+            raise HTTPException(status_code=422, detail=f"Modelo no permitido para {PROVIDERS[provider_id].nombre}.")
+        updates["modelo"] = payload.modelo
+    if payload.borrar_clave:
+        updates["api_key"] = ""
+    elif payload.api_key:
+        updates["api_key"] = payload.api_key
+    if not updates:
+        return {"success": True, "message": "Sin cambios que aplicar.", **_providers_payload(request)}
+
+    async with _provider_lock:
+        await update_provider_config(provider_id, updates)
+        await _sync_router(request)
+
+    changed = ", ".join("clave" if k == "api_key" else k for k in updates)
+    logger.info(f"Proveedor {PROVIDERS[provider_id].nombre} actualizado ({changed}).")
+    return {"success": True, "message": "Proveedor actualizado.", **_providers_payload(request)}
+
+
+@router.post("/providers/{provider_id}/test")
+async def test_provider(provider_id: str, request: Request):
+    """Comprueba la clave y el modelo del proveedor sin generar texto (no gasta cuota)."""
+    if provider_id not in PROVIDERS:
+        raise HTTPException(status_code=404, detail="Proveedor desconocido.")
+    await _sync_router(request)
+    result = await request.app.state.llm_service.check_provider(provider_id)
+    return {**result, **_providers_payload(request)}
 
 
 @router.get("/audio-devices")
@@ -80,15 +227,18 @@ async def list_audio_devices():
     devices = get_input_devices()
     return {
         "devices": devices,
-        "total": len(devices)
+        "total": len(devices),
+        "audio_disponible": is_audio_backend_available(),
+        "mensaje": "" if is_audio_backend_available() else PORTAUDIO_HELP,
     }
 
 
 @router.get("/fuel-meter")
 async def calculate_fuel_meter(request: Request):
-    """Calcula el Medidor de Combustible proyectando horas restantes de asistencia y estado de salvaguarda.
-    
-    Basado en el modo de generación por lotes (Batch Prompting) y la salvaguarda de 5 capas.
+    """Medidor de combustible: ritmo de uso de la IA y estado de la cola de respaldo.
+
+    No asume ninguna cuota fija: cada proveedor informa sus límites al fallar y la app
+    pausa solo a ese proveedor. Con todos en pausa sigue funcionando con caché y semilla.
     """
     config = await get_user_config()
     chat_sec = config.tiempo_inactividad_chat
@@ -97,34 +247,38 @@ async def calculate_fuel_meter(request: Request):
 
     intervalo_minimo_segundos = max(chat_sec, voice_sec) + cooldown_sec
     disparos_por_hora_max = 3600 / max(intervalo_minimo_segundos, 15)
-
-    limite_diario_requests = 1500
-    # Con generación por lote (1 llamada = ~10 sugerencias), cada llamada rinde 10x
+    # Cada llamada a la IA trae un lote de ~10 sugerencias (5 anclas + 5 rompehielos)
     factor_lote = 10
-    horas_asistencia_estimadas = round((limite_diario_requests * factor_lote) / max(disparos_por_hora_max, 1), 1)
+    llamadas_por_hora = round(disparos_por_hora_max / factor_lote, 2)
 
-    state: Optional[AppStateManager] = None
-    if hasattr(request.app, "state") and hasattr(request.app.state, "manager"):
-        state = request.app.state.manager
-
-    circuit_status = state.circuit_breaker_status if state else "CLOSED"
-    quota_exhausted = state.quota_exhausted if state else False
+    state = getattr(request.app.state, "manager", None)
     buffer_counts = state.get_buffer_counts() if state else {"ancla_narrativa": 0, "rompehielos": 0}
+    llm_service = request.app.state.llm_service
+    resumen = llm_service.summary()
+    proveedores = llm_service.provider_status()
+    en_pausa = [p for p in proveedores if p["estado"] == "en_pausa"]
 
-    modo_salvaguarda = "IA Conectada (Modo Lote 1 RPD = 10x)"
-    if quota_exhausted or circuit_status == "OPEN":
-        modo_salvaguarda = "Salvaguarda Offline Activa (Cero Cuota / Búfer y Semilla)"
-    elif circuit_status == "HALF_OPEN":
-        modo_salvaguarda = "Probando Reconexión con Gemini..."
+    if resumen["modo"] == "ia":
+        estado = "IA conectada"
+    elif resumen["modo"] == "respaldo_local":
+        estado = "IA en pausa: respaldo local activo"
+    else:
+        estado = "Sin claves de IA: respaldo local activo"
 
     return {
         "intervalo_minimo_entre_sugerencias_segundos": intervalo_minimo_segundos,
         "max_sugerencias_por_hora": round(disparos_por_hora_max, 1),
-        "limite_diario_solicitudes": limite_diario_requests,
-        "horas_asistencia_diaria_estimadas": horas_asistencia_estimadas,
-        "estado_combustible": "Excelente (100% Gratuito)" if horas_asistencia_estimadas > 10 else "Moderado",
-        "circuit_breaker_status": circuit_status,
-        "quota_exhausted": quota_exhausted,
+        "llamadas_ia_por_hora_estimadas": llamadas_por_hora,
+        "sugerencias_por_llamada": factor_lote,
+        "estado_combustible": estado,
+        "modo_salvaguarda": resumen["texto"],
+        "proveedor_activo": resumen["proveedor_activo"],
+        "modelo_activo": resumen["modelo_activo"],
+        "proveedores_disponibles": resumen["disponibles"],
+        "proveedores_configurados": resumen["configurados"],
+        "proveedores_en_pausa": [
+            {"id": p["id"], "nombre": p["nombre"], **(p["pausa"] or {})} for p in en_pausa
+        ],
+        "ultima_respuesta": resumen["ultima_respuesta"],
         "buffer_counts": buffer_counts,
-        "modo_salvaguarda": modo_salvaguarda
     }

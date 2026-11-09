@@ -1,7 +1,7 @@
 """Catálogo semilla offline de sugerencias conversacionales categorizadas (Banco Semilla Frío).
 
 Garantiza disponibilidad al 100% desde el segundo 0 sin depender de la nube ni consumir cuotas de API.
-Contiene más de 60 disparadores diseñados y probados para micro-streamers.
+Contiene 53 disparadores diseñados y probados para micro-streamers.
 """
 
 from typing import List, Dict, Optional

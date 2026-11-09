@@ -3,6 +3,7 @@
 import asyncio
 from typing import Optional, Dict, Any
 from app.core.logging_config import logger
+from app.core.llm_catalog import PROVIDERS
 from app.core.state import AppStateManager
 from app.services.llm_service import LLMService
 from app.services.validator_service import ValidatorService
@@ -18,6 +19,11 @@ from app.db.crud import (
 class TriggerService:
     """Servicio del Gatillo Dual que orquesta la detección de inactividad y emisión de sugerencias."""
 
+    # Si el búfer está vacío, se espera a la IA como mucho esto antes de usar el respaldo local
+    DEFAULT_AI_WAIT_SECONDS = 3.0
+    # Por debajo de esta cantidad en el búfer se pide un lote nuevo en segundo plano
+    LOW_BUFFER_WATERMARK = 2
+
     def __init__(
         self,
         state_manager: AppStateManager,
@@ -25,7 +31,8 @@ class TriggerService:
         validator_service: ValidatorService,
         ws_manager: Optional[Any] = None,
         check_interval_seconds: float = 1.5,
-        db_path: Optional[str] = None
+        db_path: Optional[str] = None,
+        ai_wait_seconds: float = DEFAULT_AI_WAIT_SECONDS
     ):
         self.state = state_manager
         self.llm_service = llm_service
@@ -33,8 +40,11 @@ class TriggerService:
         self._ws_manager = ws_manager
         self.check_interval_seconds = check_interval_seconds
         self.db_path = db_path
+        self.ai_wait_seconds = ai_wait_seconds
         self._task: Optional[asyncio.Task] = None
         self._running: bool = False
+        self._refill_task: Optional[asyncio.Task] = None
+        self.language: str = "es"
 
     @property
     def ws_manager(self):
@@ -55,6 +65,14 @@ class TriggerService:
         self._running = True
         self._task = asyncio.create_task(self._monitor_loop())
         logger.info("TriggerService (Gatillo Dual) iniciado.")
+        # Precalentar el búfer con IA sin bloquear el arranque de la sesión
+        try:
+            config = await get_user_config(self.db_path)
+            self.language = config.idioma
+            self.state.stream_category = config.categoria_stream or self.state.stream_category
+        except Exception as cfg_err:
+            logger.debug(f"No se pudo leer la configuración al iniciar el gatillo: {cfg_err}")
+        self.ensure_refill()
 
     async def stop(self) -> None:
         """Detiene el bucle de monitoreo del gatillo."""
@@ -66,7 +84,86 @@ class TriggerService:
             except asyncio.CancelledError:
                 pass
         self._task = None
+        if self._refill_task and not self._refill_task.done():
+            self._refill_task.cancel()
+            try:
+                await self._refill_task
+            except (asyncio.CancelledError, Exception):
+                pass
+        self._refill_task = None
         logger.info("TriggerService detenido.")
+
+    # ------------------------------------------------------------------ búfer de IA
+    @property
+    def is_refilling(self) -> bool:
+        return self._refill_task is not None and not self._refill_task.done()
+
+    def ensure_refill(self) -> Optional[asyncio.Task]:
+        """Pide un lote nuevo en segundo plano si hay IA disponible y no hay otro en curso."""
+        if self.is_refilling:
+            return self._refill_task
+        if not self.llm_service.has_available_provider():
+            return None
+        self._refill_task = asyncio.create_task(self._refill_buffer(
+            category=self.state.stream_category or "gaming_general",
+            stream_title=self.state.stream_title,
+            language=self.language,
+        ))
+        return self._refill_task
+
+    async def _refill_buffer(self, category: str, stream_title: str, language: str) -> bool:
+        """Pide un lote a la cola de IA y lo guarda en el búfer y en la caché SQLite."""
+        try:
+            recent_chat = self.state.get_sliding_window()
+            batch = await self.llm_service.generate_suggestion_batch(
+                category=category,
+                stream_title=stream_title,
+                language=language,
+                recent_chat=recent_chat
+            )
+            anclas = batch.get("anclas") or []
+            rompehielos = batch.get("rompehielos") or []
+            if batch.get("error") or not (anclas or rompehielos):
+                logger.info(f"Lote de IA no disponible ({batch.get('error') or 'vacío'}). Se usa el respaldo local.")
+                return False
+
+            proveedor = batch.get("proveedor") or ""
+            modelo = batch.get("modelo") or ""
+            self.state.add_buffered_suggestions("ancla_narrativa", anclas, proveedor=proveedor, modelo=modelo)
+            self.state.add_buffered_suggestions("rompehielos", rompehielos, proveedor=proveedor, modelo=modelo)
+
+            fuente_cache = f"{proveedor}:{modelo}" if proveedor else "ia"
+            cache_items = [
+                {"categoria": category, "tipo_sugerencia": "ancla_narrativa", "texto": t, "fuente": fuente_cache}
+                for t in anclas
+            ] + [
+                {"categoria": category, "tipo_sugerencia": "rompehielos", "texto": t, "fuente": fuente_cache}
+                for t in rompehielos
+            ]
+            try:
+                await save_cached_suggestions(cache_items, db_path=self.db_path)
+            except Exception as cache_err:
+                logger.debug(f"No se pudo guardar el lote en la caché SQLite: {cache_err}")
+            await self._notify_ai_status()
+            return True
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning(f"Error inesperado rellenando el búfer de IA: {exc}")
+            return False
+
+    async def _notify_ai_status(self) -> None:
+        """Avisa al panel del estado de la cola de IA (quién responde y quién está en pausa)."""
+        if not self.ws_manager:
+            return
+        try:
+            await self.ws_manager.broadcast_to_dashboards({
+                "event": "ia_estado",
+                "resumen": self.llm_service.summary(),
+                "proveedores": self.llm_service.provider_status(),
+            })
+        except Exception as ws_err:
+            logger.debug(f"No se pudo notificar el estado de IA: {ws_err}")
 
     async def _monitor_loop(self) -> None:
         """Bucle continuo de verificación de inactividad dual."""
@@ -92,6 +189,7 @@ class TriggerService:
 
                 if should_fire:
                     logger.info("¡Gatillo Dual activado! Inactividad detectada en chat y voz.")
+                    self.state.stream_category = config.categoria_stream or self.state.stream_category
                     await self.fire_trigger(language=config.idioma)
 
         except asyncio.CancelledError:
@@ -116,52 +214,38 @@ class TriggerService:
         category = getattr(self.state, "stream_category", "gaming_general") or "gaming_general"
         stream_title = getattr(self.state, "stream_title", "")
 
+        self.language = language or self.language
         suggestion_text = ""
         tokens_used = 0
-        fuente = "gemini_live"
+        fuente = ""
+        proveedor: Optional[str] = None
+        modelo: Optional[str] = None
 
-        # CAPA 1: Búfer dinámico precargado en memoria (0ms / 0 RPD)
-        buffered_text = self.state.pop_buffered_suggestion(suggestion_type)
-        if buffered_text:
-            suggestion_text = buffered_text
+        # CAPA 1: Búfer dinámico precargado en memoria (0 ms / 0 llamadas)
+        item = self.state.pop_buffered_item(suggestion_type)
+        if item:
             fuente = "buffer_dinamico"
-            logger.info(f"Sugerencia servida desde el búfer dinámico: '{suggestion_text[:45]}...'")
+            logger.info(f"Sugerencia servida desde el búfer dinámico: '{item['texto'][:45]}...'")
 
-        # CAPA 2: Generación en Lote inteligente (1 RPD = 10 sugerencias) si circuito está cerrado
-        elif not self.state.is_circuit_open() and self.llm_service._client:
-            try:
-                batch_data = await self.llm_service.generate_suggestion_batch(
-                    category=category,
-                    stream_title=stream_title,
-                    language=language
-                )
-                if batch_data.get("is_429"):
-                    self.state.trip_circuit_breaker(is_429=True)
-                elif batch_data.get("error"):
-                    self.state.trip_circuit_breaker(is_429=False)
-                else:
-                    self.state.reset_circuit_breaker()
-                    anclas = batch_data.get("anclas", [])
-                    rompehielos = batch_data.get("rompehielos", [])
-                    self.state.add_buffered_suggestions("ancla_narrativa", anclas)
-                    self.state.add_buffered_suggestions("rompehielos", rompehielos)
+        # CAPA 2: Cola de IA (1 llamada = ~10 sugerencias). Se espera como mucho unos segundos;
+        # si tarda más, el lote sigue llegando en segundo plano y ahora se usa el respaldo local.
+        elif self.llm_service.has_available_provider() or self.is_refilling:
+            refill = self.ensure_refill()
+            if refill is not None and self.ai_wait_seconds > 0:
+                try:
+                    await asyncio.wait_for(asyncio.shield(refill), timeout=self.ai_wait_seconds)
+                except asyncio.TimeoutError:
+                    logger.info("La IA tarda: se usa el respaldo local mientras se rellena el búfer.")
+                except Exception as refill_err:
+                    logger.debug(f"Relleno de búfer falló: {refill_err}")
+                item = self.state.pop_buffered_item(suggestion_type)
+                if item:
+                    fuente = f"{item.get('proveedor') or 'ia'}_batch"
 
-                    # Persistir en SQLite Sugerencias_Cache_Local
-                    cache_items = [
-                        {"categoria": category, "tipo_sugerencia": "ancla_narrativa", "texto": t, "fuente": "gemini_batch"}
-                        for t in anclas
-                    ] + [
-                        {"categoria": category, "tipo_sugerencia": "rompehielos", "texto": t, "fuente": "gemini_batch"}
-                        for t in rompehielos
-                    ]
-                    await save_cached_suggestions(cache_items, db_path=self.db_path)
-
-                    suggestion_text = self.state.pop_buffered_suggestion(suggestion_type) or ""
-                    tokens_used = 120
-                    fuente = "gemini_batch"
-            except Exception as batch_err:
-                logger.warning(f"Error generando lote Gemini: {batch_err}")
-                self.state.trip_circuit_breaker(is_429=("429" in str(batch_err)))
+        if item:
+            suggestion_text = item["texto"]
+            proveedor = item.get("proveedor") or None
+            modelo = item.get("modelo") or None
 
         # CAPA 3: Caché persistente en SQLite (prioriza sugerencias históricas menos usadas)
         if not suggestion_text:
@@ -186,6 +270,10 @@ class TriggerService:
             fuente = "seed_bank_offline"
             logger.info(f"Sugerencia servida desde Banco Semilla Frío: '{suggestion_text[:45]}...'")
 
+        # Reponer el búfer en segundo plano si se está quedando vacío
+        if self.state.get_buffer_counts()[suggestion_type] < self.LOW_BUFFER_WATERMARK:
+            self.ensure_refill()
+
         # 3. Guardar en SQLite en la tabla Registro_Sugerencias_LLM
         sug_id = 0
         try:
@@ -195,7 +283,10 @@ class TriggerService:
                 espectadores=viewers,
                 tokens_usados=tokens_used,
                 tipo_sugerencia=suggestion_type,
-                db_path=self.db_path
+                db_path=self.db_path,
+                fuente=fuente,
+                proveedor=proveedor or "",
+                modelo=modelo or ""
             )
         except Exception as db_err:
             logger.error(f"Error al guardar sugerencia en SQLite: {db_err}")
@@ -216,12 +307,18 @@ class TriggerService:
             "espectadores": viewers,
             "timeout": 15,
             "is_manual": is_manual,
-            "fuente": fuente
+            "fuente": fuente,
+            "proveedor": proveedor,
+            "proveedor_nombre": PROVIDERS[proveedor].nombre if proveedor in PROVIDERS else None,
+            "modelo": modelo
         }
 
-        # 5. Emitir exclusivamente al widget de OBS Studio
+        # 5. Emitir al widget de OBS Studio solo lo que necesita mostrar
         if self.ws_manager:
-            await self.ws_manager.broadcast_to_widgets(event_payload)
+            await self.ws_manager.broadcast_to_widgets({
+                key: event_payload[key]
+                for key in ("event", "id", "texto", "tipo", "espectadores", "timeout", "is_manual")
+            })
 
             # Notificar también al panel de control
             await self.ws_manager.broadcast_to_dashboards(event_payload)

@@ -1,176 +1,516 @@
-"""Google Gemini LLM service with audience-aware prompt engineering and semantic embeddings."""
+"""Enrutador de IA con cola de respaldo: Gemini, Claude, Groq y ChatGPT en el orden elegido.
 
-import math
+- El orden, el interruptor, la clave y el modelo de cada proveedor se guardan en SQLite.
+- Cada proveedor tiene su propia pausa según el tipo de fallo (no hay un circuito global).
+- Una cadena prueba cada proveedor disponible como máximo una vez, con tiempo máximo por
+  llamada y por cadena. Si todos fallan, quien llama usa caché local o banco semilla.
+- Las claves nunca salen en respuestas ni en logs.
+"""
+
 import asyncio
-from typing import List, Dict, Any, Optional
+import time
+from dataclasses import dataclass, field
 from difflib import SequenceMatcher
-from google import genai
-from google.genai import types
+from typing import Any, Awaitable, Callable, Dict, List, Optional
 
-from app.core.logging_config import logger
+import httpx
+
 from app.core.config import get_settings
+from app.core.llm_catalog import DEFAULT_ORDER, PROVIDERS, normalize_order
+from app.core.logging_config import logger
+from app.services import llm_providers as lp
+
+# --------------------------------------------------------------------------- pausas
+MINUTE = 60.0
+HOUR = 3600.0
+MAX_PROVIDER_PAUSE = 8 * 24 * HOUR       # tope de seguridad (cuota semanal + margen)
+MIN_LIMIT_PAUSE = 15.0                    # nunca reintentar un 429 antes de esto
+CONFIG_PAUSE = 24 * HOUR                  # clave o modelo mal: hasta que se corrija
+NO_BALANCE_PAUSE = HOUR                   # sin saldo: se vuelve a comprobar cada hora
+
+PAUSE_LABELS = {
+    lp.SATURADO: "Tráfico elevado",
+    f"{lp.LIMITE}_minuto": "Límite por minuto",
+    f"{lp.LIMITE}_5h": "Cuota de 5 h agotada",
+    f"{lp.LIMITE}_diaria": "Cuota diaria agotada",
+    f"{lp.LIMITE}_semanal": "Cuota semanal agotada",
+    lp.LIMITE: "Límite de uso alcanzado",
+    lp.SIN_SALDO: "Sin saldo o créditos",
+    lp.CLAVE_INVALIDA: "Clave inválida",
+    lp.MODELO: "Modelo no disponible",
+    lp.RECHAZADA: "Petición rechazada",
+    lp.RESPUESTA_INVALIDA: "Respuesta inválida",
+    lp.RED: "Sin conexión",
+}
+
+# Pausas que solo se arreglan cambiando la configuración o probando la clave
+CONFIG_PAUSE_TYPES = {lp.CLAVE_INVALIDA, lp.MODELO, lp.SIN_SALDO}
+
+
+def _backoff(base: float, consecutive: int, cap: float) -> float:
+    return min(base * (2 ** max(consecutive - 1, 0)), cap)
+
+
+def compute_pause(error: lp.ProviderError, consecutive: int) -> float:
+    """Segundos de pausa para un proveedor según el fallo.
+
+    Se usa la espera que indique el proveedor. Sin esa pista, la pausa es corta y crece con los
+    fallos seguidos (nunca se asumen horas o días sin evidencia).
+    """
+    hint = error.retry_after
+    if error.kind == lp.LIMITE:
+        if hint is not None:
+            return min(max(hint, MIN_LIMIT_PAUSE), MAX_PROVIDER_PAUSE)
+        long_window = error.window in ("5h", "diaria", "semanal")
+        return _backoff(MINUTE, consecutive, HOUR if long_window else 15 * MINUTE)
+    if error.kind == lp.SATURADO:
+        if hint is not None:
+            return min(max(hint, 5.0), 30 * MINUTE)
+        return _backoff(2 * MINUTE, consecutive, 15 * MINUTE)
+    if error.kind == lp.RED:
+        return _backoff(30.0, consecutive, 5 * MINUTE)
+    if error.kind == lp.RESPUESTA_INVALIDA:
+        return _backoff(MINUTE, consecutive, 15 * MINUTE)
+    if error.kind == lp.RECHAZADA:
+        return _backoff(5 * MINUTE, consecutive, HOUR)
+    if error.kind == lp.SIN_SALDO:
+        return NO_BALANCE_PAUSE
+    return CONFIG_PAUSE
+
+
+def pause_type(error: lp.ProviderError) -> str:
+    if error.kind == lp.LIMITE and error.window:
+        return f"{lp.LIMITE}_{error.window}"
+    return error.kind
+
+
+# --------------------------------------------------------------------------- modelos de datos
+@dataclass
+class ProviderSettings:
+    id: str
+    position: int
+    enabled: bool = True
+    api_key: str = ""
+    model: str = ""
+
+
+@dataclass
+class ProviderHealth:
+    paused_until: float = 0.0          # epoch (reloj de pared) para sobrevivir reinicios
+    pause_type: str = ""
+    pause_detail: str = ""
+    consecutive_failures: int = 0
+    last_success_at: float = 0.0
+    last_error: str = ""
+
+
+@dataclass
+class ChainResult:
+    ok: bool
+    text: str = ""
+    data: Optional[Dict[str, Any]] = None
+    provider: str = ""
+    model: str = ""
+    tokens: int = 0
+    attempts: List[Dict[str, Any]] = field(default_factory=list)
+    error: str = ""
+
+
+PersistPause = Callable[[str, float, str, str], Awaitable[None]]
 
 
 class LLMService:
-    """Servicio para interacción con la API de Google Gemini (Flash y Embeddings)."""
+    """Enrutador compartido por el gatillo de sugerencias y el informe post-stream."""
 
-    def __init__(self, api_key: Optional[str] = None):
-        self.api_key = api_key or get_settings().gemini_api_key
-        self._client: Optional[genai.Client] = None
-        self._init_client()
+    # Tiempos máximos por defecto (segundos)
+    BATCH_CALL_TIMEOUT = 20.0
+    BATCH_CHAIN_BUDGET = 45.0
+    REPORT_CALL_TIMEOUT = 45.0
+    REPORT_CHAIN_BUDGET = 120.0
+    CHECK_TIMEOUT = 10.0
 
-    def _init_client(self) -> None:
-        """Inicializa el cliente de Google GenAI si la API Key está presente."""
-        clean_key = (self.api_key or "").strip()
-        if clean_key:
-            try:
-                self._client = genai.Client(api_key=clean_key)
-                logger.info("Cliente de Google GenAI inicializado correctamente.")
-            except Exception as exc:
-                logger.warning(f"No se pudo inicializar cliente GenAI: {exc}")
-                self._client = None
-        else:
-            self._client = None
-
-    def update_api_key(self, new_key: str) -> None:
-        """Actualiza la clave API dinámicamente desde el panel de configuración."""
-        self.api_key = (new_key or "").strip()
-        self._init_client()
-
-    async def generate_suggestion(
+    def __init__(
         self,
-        viewers: int,
-        recent_chat: List[Dict[str, Any]],
-        language: str = "es"
-    ) -> Dict[str, Any]:
-        """Genera una sugerencia contextual adaptada al tamaño de la audiencia en vivo."""
-        is_solo = viewers <= 1
-        suggestion_type = "ancla_narrativa" if is_solo else "rompehielos"
+        api_key: Optional[str] = None,
+        providers: Optional[List[ProviderSettings]] = None,
+        transport: Optional[httpx.AsyncBaseTransport] = None,
+        clock: Callable[[], float] = time.time,
+    ):
+        if providers is None:
+            providers = self._providers_from_keys({"gemini": api_key}) if api_key is not None \
+                else self._providers_from_settings()
+        self._providers: List[ProviderSettings] = self._normalize(providers)
+        self._health: Dict[str, ProviderHealth] = {pid: ProviderHealth() for pid in PROVIDERS}
+        self._transport = transport
+        self._http_client: Optional[httpx.AsyncClient] = None
+        self._clock = clock
+        self._persist_pause: Optional[PersistPause] = None
+        self.last_response: Optional[Dict[str, Any]] = None
 
-        # Construir contexto del chat reciente
-        chat_context_lines = []
-        for msg in recent_chat[-5:]:
-            autor = msg.get("autor", "Espectador")
-            texto = msg.get("texto", "")
-            if texto:
-                chat_context_lines.append(f"{autor}: {texto}")
-        chat_context_str = "\n".join(chat_context_lines) if chat_context_lines else "(Sin mensajes recientes)"
+    # ------------------------------------------------------------------ configuración
+    @staticmethod
+    def _providers_from_keys(keys: Dict[str, Optional[str]]) -> List[ProviderSettings]:
+        return [
+            ProviderSettings(
+                id=pid,
+                position=index,
+                enabled=True,
+                api_key=(keys.get(pid) or "").strip(),
+                model=PROVIDERS[pid].modelo_por_defecto,
+            )
+            for index, pid in enumerate(DEFAULT_ORDER)
+        ]
 
-        # Prompts conscientes de la audiencia
-        if is_solo:
-            system_instruction = (
-                "Eres un copiloto y director de streaming para un creador de contenido en vivo. "
-                "Actualmente el streamer está transmitiendo solo o casi sin espectadores (0 a 1 espectadores) y tanto el chat como el streamer llevan un momento en silencio.\n"
-                "Tu objetivo es proponerle un 'ANCLA NARRATIVA': un tema para pensar en voz alta, una reflexión sobre su partida/estrategia actual, o una anécdota personal corta.\n"
-                "REGLAS ESTRICTAS:\n"
-                "1. NO le pidas que pregunte nada al chat, ya que no hay audiencia activa y eso genera incomodidad.\n"
-                "2. Debe ser directo, natural y breve (máximo 1 o 2 oraciones impactantes).\n"
-                "3. Idioma: " + ("Español" if language.startswith("es") else "English") + "."
-            )
-            prompt = (
-                f"Contexto del stream:\n"
-                f"- Espectadores concurrentes: {viewers}\n"
-                f"- Últimos mensajes: {chat_context_str}\n\n"
-                "Genera un ancla narrativa para que el streamer hable solo y rompa el silencio con soltura."
-            )
-        else:
-            system_instruction = (
-                "Eres un copiloto de streaming en vivo para un creador de contenido. "
-                f"Actualmente hay {viewers} espectadores concurrentes pero el chat ha quedado en silencio.\n"
-                "Tu objetivo es proponer un 'ROMPEHIELOS' o trivia interactiva para activar el chat de inmediato.\n"
-                "REGLAS ESTRICTAS:\n"
-                "1. Haz una pregunta atractiva, divertida o un dilema rápido para que los espectadores escriban en el chat.\n"
-                "2. Máximo 1 o 2 oraciones claras y enérgicas.\n"
-                "3. Idioma: " + ("Español" if language.startswith("es") else "English") + "."
-            )
-            prompt = (
-                f"Contexto del stream:\n"
-                f"- Espectadores concurrentes: {viewers}\n"
-                f"- Últimos mensajes del chat:\n{chat_context_str}\n\n"
-                "Genera un rompehielos dinámico para activar la participación de la audiencia."
-            )
+    @classmethod
+    def _providers_from_settings(cls) -> List[ProviderSettings]:
+        settings = get_settings()
+        return cls._providers_from_keys({
+            "gemini": settings.gemini_api_key,
+            "claude": settings.anthropic_api_key,
+            "groq": settings.groq_api_key,
+            "openai": settings.openai_api_key,
+        })
 
-        # Si no hay cliente activo o clave configurada, usar plantillas preconfiguradas de contingencia
-        if not self._client:
-            logger.info("Sin API Key de Gemini configurada. Utilizando sugerencia predeterminada de contingencia.")
-            if is_solo:
-                fallback_text = (
-                    "Comenta en voz alta cuál es tu objetivo en este momento del juego y qué estrategia vas a seguir."
-                )
+    @staticmethod
+    def _normalize(providers: List[ProviderSettings]) -> List[ProviderSettings]:
+        by_id = {p.id: p for p in providers if p.id in PROVIDERS}
+        ordered_ids = normalize_order([p.id for p in sorted(providers, key=lambda p: p.position)])
+        result = []
+        for index, pid in enumerate(ordered_ids):
+            current = by_id.get(pid) or ProviderSettings(id=pid, position=index, model=PROVIDERS[pid].modelo_por_defecto)
+            model = current.model if current.model in PROVIDERS[pid].modelos else PROVIDERS[pid].modelo_por_defecto
+            result.append(ProviderSettings(
+                id=pid, position=index, enabled=bool(current.enabled),
+                api_key=(current.api_key or "").strip(), model=model,
+            ))
+        return result
+
+    def set_pause_persistence(self, persist: Optional[PersistPause]) -> None:
+        """Función async que guarda las pausas en SQLite (None = solo en memoria)."""
+        self._persist_pause = persist
+
+    def apply_saved_configs(self, configs: List[Any], restore_pauses: bool = True) -> None:
+        """Reemplaza la configuración de una vez (lista de ProviderConfigModel de SQLite).
+
+        Las cadenas en curso siguen con su copia; las nuevas usan esta.
+        """
+        new_providers = [
+            ProviderSettings(
+                id=c.proveedor, position=c.posicion, enabled=c.habilitado,
+                api_key=c.api_key, model=c.modelo,
+            )
+            for c in configs
+        ]
+        old_by_id = {p.id: p for p in self._providers}
+        self._providers = self._normalize(new_providers)
+        for provider in self._providers:
+            old = old_by_id.get(provider.id)
+            if old and (old.api_key != provider.api_key or old.model != provider.model):
+                self._health[provider.id] = ProviderHealth()
+        if restore_pauses:
+            for c in configs:
+                health = self._health.get(c.proveedor)
+                if health and c.pausa_hasta and c.pausa_hasta > health.paused_until:
+                    health.paused_until = c.pausa_hasta
+                    health.pause_type = c.pausa_tipo
+                    health.pause_detail = c.pausa_detalle
+
+    def update_api_key(self, new_key: str, provider_id: str = "gemini") -> None:
+        """Compatibilidad: cambia la clave de un proveedor en memoria."""
+        for provider in self._providers:
+            if provider.id == provider_id:
+                if provider.api_key != (new_key or "").strip():
+                    self._health[provider_id] = ProviderHealth()
+                provider.api_key = (new_key or "").strip()
+
+    @property
+    def api_key(self) -> str:
+        """Compatibilidad: clave de Gemini."""
+        return next((p.api_key for p in self._providers if p.id == "gemini"), "")
+
+    def get_order(self) -> List[str]:
+        return [p.id for p in self._providers]
+
+    # ------------------------------------------------------------------ estado
+    def _is_paused(self, provider_id: str, now: Optional[float] = None) -> bool:
+        now = self._clock() if now is None else now
+        return self._health[provider_id].paused_until > now
+
+    def available_providers(self) -> List[ProviderSettings]:
+        """Proveedores activos, con clave y sin pausa, en el orden de la cola."""
+        now = self._clock()
+        return [p for p in self._providers if p.enabled and p.api_key and not self._is_paused(p.id, now)]
+
+    def has_available_provider(self) -> bool:
+        return bool(self.available_providers())
+
+    def has_any_key(self) -> bool:
+        return any(p.api_key for p in self._providers)
+
+    def provider_status(self) -> List[Dict[str, Any]]:
+        """Estado de la cola para el panel (sin claves)."""
+        now = self._clock()
+        status = []
+        for provider in self._providers:
+            spec = PROVIDERS[provider.id]
+            health = self._health[provider.id]
+            paused = health.paused_until > now
+            if not provider.enabled:
+                state = "desactivado"
+            elif not provider.api_key:
+                state = "sin_clave"
+            elif paused:
+                state = "en_pausa"
             else:
-                fallback_text = (
-                    "Oigan en el chat, ¿alguno de ustedes ya había jugado esta parte antes o es primera vez que la ven?"
-                )
-            return {
-                "texto": fallback_text,
-                "tipo": suggestion_type,
-                "tokens_usados": 0,
-                "espectadores": viewers
-            }
+                state = "listo"
+            status.append({
+                "id": provider.id,
+                "nombre": spec.nombre,
+                "empresa": spec.empresa,
+                "posicion": provider.position,
+                "habilitado": provider.enabled,
+                "tiene_clave": bool(provider.api_key),
+                "modelo": provider.model,
+                "modelos": list(spec.modelos),
+                "url_clave": spec.url_clave,
+                "estado": state,
+                "pausa": {
+                    "tipo": health.pause_type,
+                    "etiqueta": PAUSE_LABELS.get(health.pause_type, "En pausa"),
+                    "detalle": health.pause_detail,
+                    "hasta": round(health.paused_until, 1),
+                    "segundos_restantes": max(int(health.paused_until - now), 0),
+                } if paused else None,
+                "ultimo_exito": round(health.last_success_at, 1) if health.last_success_at else None,
+                "ultimo_error": health.last_error or None,
+            })
+        return status
 
+    def summary(self) -> Dict[str, Any]:
+        available = self.available_providers()
+        active = available[0] if available else None
+        configured = [p for p in self._providers if p.enabled and p.api_key]
+        if active:
+            mode = "ia"
+            text = f"IA conectada: {PROVIDERS[active.id].nombre} ({active.model})"
+        elif configured:
+            mode = "respaldo_local"
+            text = "Todos los proveedores en pausa: usando caché y banco semilla"
+        else:
+            mode = "sin_ia"
+            text = "Sin claves de IA: usando caché y banco semilla"
+        return {
+            "modo": mode,
+            "texto": text,
+            "proveedor_activo": active.id if active else None,
+            "modelo_activo": active.model if active else None,
+            "disponibles": len(available),
+            "configurados": len(configured),
+            "ultima_respuesta": self.last_response,
+        }
+
+    # ------------------------------------------------------------------ registro de resultados
+    async def _record_success(self, provider: ProviderSettings, purpose: str) -> None:
+        health = self._health[provider.id]
+        had_pause = bool(health.paused_until or health.pause_type)
+        health.consecutive_failures = 0
+        health.last_success_at = self._clock()
+        health.last_error = ""
+        health.paused_until = 0.0
+        health.pause_type = ""
+        health.pause_detail = ""
+        self.last_response = {
+            "proveedor": provider.id,
+            "nombre": PROVIDERS[provider.id].nombre,
+            "modelo": provider.model,
+            "hora": round(health.last_success_at, 1),
+            "uso": purpose,
+        }
+        if had_pause:
+            await self._save_pause(provider.id, health)
+
+    async def _record_failure(self, provider: ProviderSettings, error: lp.ProviderError) -> None:
+        health = self._health[provider.id]
+        health.consecutive_failures += 1
+        seconds = compute_pause(error, health.consecutive_failures)
+        health.paused_until = self._clock() + seconds
+        health.pause_type = pause_type(error)
+        health.pause_detail = lp.sanitize(error.message, provider.api_key)
+        health.last_error = health.pause_detail
+        logger.warning(
+            f"IA {PROVIDERS[provider.id].nombre} ({provider.model}) falló: "
+            f"{PAUSE_LABELS.get(health.pause_type, health.pause_type)} — {health.pause_detail.rstrip('.')}. "
+            f"En pausa {int(seconds)} s."
+        )
+        await self._save_pause(provider.id, health)
+
+    async def _save_pause(self, provider_id: str, health: ProviderHealth) -> None:
+        if not self._persist_pause:
+            return
         try:
-            # Llamada oficial con google-genai SDK
-            response = await asyncio.to_thread(
-                self._client.models.generate_content,
-                model="gemini-2.5-flash",
-                contents=prompt,
-                config=types.GenerateContentConfig(
-                    system_instruction=system_instruction,
-                    temperature=0.7,
-                    max_output_tokens=120,
+            await self._persist_pause(provider_id, health.paused_until, health.pause_type, health.pause_detail)
+        except Exception as exc:
+            logger.debug(f"No se pudo guardar la pausa de {provider_id}: {exc}")
+
+    def clear_pause(self, provider_id: str) -> None:
+        if provider_id in self._health:
+            self._health[provider_id] = ProviderHealth(last_success_at=self._health[provider_id].last_success_at)
+
+    # ------------------------------------------------------------------ HTTP
+    def _http(self) -> httpx.AsyncClient:
+        if self._http_client is None or self._http_client.is_closed:
+            self._http_client = httpx.AsyncClient(transport=self._transport, timeout=self.BATCH_CALL_TIMEOUT)
+        return self._http_client
+
+    async def aclose(self) -> None:
+        if self._http_client is not None and not self._http_client.is_closed:
+            await self._http_client.aclose()
+        self._http_client = None
+
+    # ------------------------------------------------------------------ cadena de respaldo
+    async def run_chain(
+        self,
+        system: str,
+        prompt: str,
+        *,
+        parse: Optional[Callable[[str], Dict[str, Any]]] = None,
+        json_mode: bool = True,
+        max_tokens: int = 2048,
+        call_timeout: Optional[float] = None,
+        chain_budget: Optional[float] = None,
+        purpose: str = "sugerencias",
+    ) -> ChainResult:
+        """Prueba los proveedores disponibles en orden; cada uno como máximo una vez."""
+        call_timeout = call_timeout or self.BATCH_CALL_TIMEOUT
+        chain_budget = chain_budget or self.BATCH_CHAIN_BUDGET
+        snapshot = list(self.available_providers())
+        attempts: List[Dict[str, Any]] = []
+        if not snapshot:
+            return ChainResult(ok=False, error="ningún proveedor de IA disponible", attempts=attempts)
+
+        started = time.monotonic()
+        for provider in snapshot:
+            remaining = chain_budget - (time.monotonic() - started)
+            if remaining < 2.0:
+                attempts.append({"proveedor": provider.id, "resultado": "omitido_por_tiempo"})
+                break
+            if self._is_paused(provider.id):
+                continue  # otra cadena lo pausó mientras esta avanzaba
+            timeout = min(call_timeout, remaining)
+            try:
+                reply = await lp.generate(
+                    self._http(), provider.id, provider.api_key, provider.model,
+                    system, prompt, json_mode=json_mode, max_tokens=max_tokens, timeout=timeout,
                 )
+                data = None
+                if parse is not None:
+                    try:
+                        data = parse(reply.text)
+                    except (ValueError, TypeError, KeyError) as parse_err:
+                        raise lp.ProviderError(lp.RESPUESTA_INVALIDA, f"respuesta malformada: {parse_err}")
+            except lp.ProviderError as error:
+                await self._record_failure(provider, error)
+                attempts.append({
+                    "proveedor": provider.id,
+                    "resultado": pause_type(error),
+                    "detalle": lp.sanitize(error.message, provider.api_key),
+                })
+                continue
+            except Exception as unexpected:  # nunca dejar caer al gatillo
+                error = lp.ProviderError(lp.RESPUESTA_INVALIDA, f"error inesperado: {unexpected.__class__.__name__}")
+                await self._record_failure(provider, error)
+                attempts.append({"proveedor": provider.id, "resultado": lp.RESPUESTA_INVALIDA})
+                continue
+
+            await self._record_success(provider, purpose)
+            attempts.append({"proveedor": provider.id, "resultado": "ok"})
+            return ChainResult(
+                ok=True, text=reply.text, data=data, provider=provider.id,
+                model=provider.model, tokens=reply.tokens, attempts=attempts,
             )
 
-            result_text = response.text.strip() if response and response.text else ""
-            result_text = result_text.strip('"\'')
+        return ChainResult(ok=False, error="todos los proveedores fallaron", attempts=attempts)
 
-            tokens_count = 0
-            if hasattr(response, "usage_metadata") and response.usage_metadata:
-                tokens_count = response.usage_metadata.total_token_count or 0
-
+    async def check_provider(self, provider_id: str) -> Dict[str, Any]:
+        """Botón «Probar»: comprueba clave y modelo sin generar texto."""
+        provider = next((p for p in self._providers if p.id == provider_id), None)
+        if provider is None:
+            return {"ok": False, "tipo": lp.RECHAZADA, "mensaje": "Proveedor desconocido."}
+        if not provider.api_key:
+            return {"ok": False, "tipo": "sin_clave", "mensaje": "Primero guarda una clave para este proveedor."}
+        try:
+            await lp.check_key(self._http(), provider.id, provider.api_key, provider.model, timeout=self.CHECK_TIMEOUT)
+        except lp.ProviderError as error:
+            kind = pause_type(error)
+            if error.kind in CONFIG_PAUSE_TYPES:
+                await self._record_failure(provider, error)
             return {
-                "texto": result_text,
-                "tipo": suggestion_type,
-                "tokens_usados": tokens_count,
-                "espectadores": viewers
+                "ok": False,
+                "tipo": kind,
+                "mensaje": f"{PAUSE_LABELS.get(kind, 'Error')}: {lp.sanitize(error.message, provider.api_key)}",
             }
+        health = self._health[provider.id]
+        if health.pause_type in CONFIG_PAUSE_TYPES:
+            self.clear_pause(provider.id)
+            await self._save_pause(provider.id, self._health[provider.id])
+        return {
+            "ok": True,
+            "tipo": "ok",
+            "mensaje": f"La clave de {PROVIDERS[provider.id].nombre} funciona con {provider.model}.",
+        }
 
-        except Exception as exc:
-            err_msg = str(exc)
-            logger.error(f"Error al llamar a Gemini Flash: {err_msg}")
-            is_429 = "429" in err_msg or "ResourceExhausted" in err_msg or "quota" in err_msg.lower()
+    # ------------------------------------------------------------------ sugerencias
+    @staticmethod
+    def _language_name(language: str) -> str:
+        return "Español" if (language or "es").startswith("es") else "English"
 
-            from app.core.seed_bank import get_random_seed_suggestion
-            fallback_text = get_random_seed_suggestion("gaming_general", is_solo=is_solo)
+    @staticmethod
+    def _parse_batch(text: str) -> Dict[str, Any]:
+        data = lp.extract_json_object(text)
 
-            return {
-                "texto": fallback_text,
-                "tipo": suggestion_type,
-                "tokens_usados": 0,
-                "espectadores": viewers,
-                "error": err_msg,
-                "is_429": is_429
-            }
+        def clean(values: Any) -> List[str]:
+            if not isinstance(values, list):
+                return []
+            result: List[str] = []
+            for value in values:
+                item = str(value).strip().strip('"').strip()
+                if 8 <= len(item) <= 320 and item not in result:
+                    result.append(item)
+            return result
+
+        anclas = clean(data.get("anclas"))
+        rompehielos = clean(data.get("rompehielos"))
+        if not anclas and not rompehielos:
+            raise ValueError("el JSON no trae sugerencias en 'anclas' ni 'rompehielos'")
+        return {"anclas": anclas, "rompehielos": rompehielos}
 
     async def generate_suggestion_batch(
         self,
         category: str = "gaming_general",
         stream_title: str = "",
-        language: str = "es"
+        language: str = "es",
+        recent_chat: Optional[List[Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
-        """Genera un lote completo de anclas narrativas y rompehielos (Batch Prompting).
-        
-        Permite obtener 10-14 sugerencias de alta calidad con exactamente 1 llamada (1 RPD).
-        """
-        if not self._client:
-            logger.info("Sin API Key activa para lote Gemini. Devolviendo lote vacío para uso de banco semilla.")
-            return {"anclas": [], "rompehielos": [], "error": "No API Key", "is_429": False}
+        """Genera un lote de anclas narrativas y rompehielos con 1 sola llamada (la primera IA que responda)."""
+        if not self.has_available_provider():
+            return {"anclas": [], "rompehielos": [], "error": "Sin proveedor de IA disponible", "is_429": False}
 
-        prompt = f"""Genera un conjunto de sugerencias de conversación para un streamer en vivo.
+        chat_lines = [
+            f"{m.get('autor', 'Espectador')}: {m.get('texto', '')}"
+            for m in (recent_chat or [])[-5:] if m.get("texto")
+        ]
+        chat_context = "\n".join(chat_lines) if chat_lines else "(sin mensajes recientes)"
+        system = (
+            "Eres un copiloto de streaming en vivo. Propones frases breves y naturales para que el "
+            "streamer rompa silencios incómodos. Respondes únicamente con JSON válido."
+        )
+        prompt = f"""Genera sugerencias de conversación para un streamer en vivo.
 Contexto:
-- Categoría / Tipo de contenido: {category}
+- Categoría / tipo de contenido: {category}
 - Título del stream o juego: {stream_title or 'Transmisión en vivo'}
-- Idioma: {"Español" if language.startswith("es") else "English"}
+- Idioma: {self._language_name(language)}
+- Últimos mensajes del chat:
+{chat_context}
 
 Requisitos:
 1. "anclas": 5 anclas narrativas breves (1-2 oraciones) para cuando el streamer está solo o con 0-1 espectadores (pensar en voz alta, estrategias, reflexiones personales, SIN preguntas al chat).
@@ -182,41 +522,77 @@ Responde ÚNICAMENTE con un objeto JSON válido con esta estructura exacta:
   "rompehielos": ["...", "...", "...", "...", "..."]
 }}
 """
-        try:
-            response = await asyncio.to_thread(
-                self._client.models.generate_content,
-                model="gemini-2.5-flash",
-                contents=prompt,
-                config=types.GenerateContentConfig(
-                    temperature=0.7,
-                    max_output_tokens=600,
-                    response_mime_type="application/json"
-                )
-            )
-            raw_text = response.text.strip() if response and response.text else "{}"
-            if raw_text.startswith("```"):
-                lines = raw_text.splitlines()
-                if lines[0].startswith("```"):
-                    lines = lines[1:]
-                if lines and lines[-1].startswith("```"):
-                    lines = lines[:-1]
-                raw_text = "\n".join(lines).strip()
+        result = await self.run_chain(
+            system, prompt, parse=self._parse_batch, json_mode=True, max_tokens=2048,
+            call_timeout=self.BATCH_CALL_TIMEOUT, chain_budget=self.BATCH_CHAIN_BUDGET,
+            purpose="sugerencias",
+        )
+        if not result.ok:
+            limited = any(str(a.get("resultado", "")).startswith(lp.LIMITE) for a in result.attempts)
+            return {
+                "anclas": [], "rompehielos": [], "error": result.error,
+                "is_429": limited, "intentos": result.attempts,
+            }
+        data = result.data or {}
+        logger.info(
+            f"Lote generado por {PROVIDERS[result.provider].nombre} ({result.model}): "
+            f"{len(data.get('anclas', []))} anclas, {len(data.get('rompehielos', []))} rompehielos."
+        )
+        return {
+            "anclas": data.get("anclas", []),
+            "rompehielos": data.get("rompehielos", []),
+            "proveedor": result.provider,
+            "modelo": result.model,
+            "tokens_usados": result.tokens,
+            "is_429": False,
+            "intentos": result.attempts,
+        }
 
-            import json
-            data = json.loads(raw_text)
-            anclas = [str(x).strip() for x in data.get("anclas", []) if str(x).strip()]
-            rompehielos = [str(x).strip() for x in data.get("rompehielos", []) if str(x).strip()]
-            logger.info(f"Lote Gemini generado con éxito: {len(anclas)} anclas, {len(rompehielos)} rompehielos.")
-            return {"anclas": anclas, "rompehielos": rompehielos, "is_429": False}
-        except Exception as exc:
-            err_msg = str(exc)
-            logger.error(f"Error al generar lote con Gemini Flash: {err_msg}")
-            is_429 = "429" in err_msg or "ResourceExhausted" in err_msg or "quota" in err_msg.lower()
-            return {"anclas": [], "rompehielos": [], "error": err_msg, "is_429": is_429}
+    async def generate_suggestion(
+        self,
+        viewers: int,
+        recent_chat: List[Dict[str, Any]],
+        language: str = "es",
+        category: str = "gaming_general",
+    ) -> Dict[str, Any]:
+        """Una sugerencia suelta adaptada a la audiencia (usa el mismo lote y toma la primera)."""
+        is_solo = viewers <= 1
+        suggestion_type = "ancla_narrativa" if is_solo else "rompehielos"
+        batch = await self.generate_suggestion_batch(category=category, language=language, recent_chat=recent_chat)
+        items = batch.get("anclas" if is_solo else "rompehielos") or []
+        if items:
+            return {
+                "texto": items[0],
+                "tipo": suggestion_type,
+                "tokens_usados": batch.get("tokens_usados", 0),
+                "espectadores": viewers,
+                "proveedor": batch.get("proveedor"),
+                "modelo": batch.get("modelo"),
+            }
+        from app.core.seed_bank import get_random_seed_suggestion
+        return {
+            "texto": get_random_seed_suggestion(category, is_solo=is_solo),
+            "tipo": suggestion_type,
+            "tokens_usados": 0,
+            "espectadores": viewers,
+            "proveedor": None,
+            "modelo": None,
+            "error": batch.get("error"),
+            "is_429": batch.get("is_429", False),
+        }
 
+    async def generate_report(self, system: str, prompt: str) -> ChainResult:
+        """Informe post-stream: misma cola, tiempos más largos."""
+        return await self.run_chain(
+            system, prompt, parse=lp.extract_json_object, json_mode=True, max_tokens=4096,
+            call_timeout=self.REPORT_CALL_TIMEOUT, chain_budget=self.REPORT_CHAIN_BUDGET,
+            purpose="informe",
+        )
+
+    # ------------------------------------------------------------------ similitud local
     async def compute_similarity(self, text1: str, text2: str) -> float:
         """Calcula la similitud semántica y léxica de manera 100% local y determinista.
-        
+
         No realiza llamadas de red ni consume cuota de API, garantizando 0 RPD en validación.
         Combina correspondencia difusa de secuencias (Gestalt), solapamiento de tokens (Jaccard)
         y coeficientes de n-gramas de caracteres.

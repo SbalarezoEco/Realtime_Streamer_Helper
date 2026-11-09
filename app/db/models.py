@@ -50,7 +50,10 @@ CREATE TABLE IF NOT EXISTS Registro_Sugerencias_LLM (
     espectadores INTEGER DEFAULT 0,
     texto_sugerencia TEXT NOT NULL,
     tokens_usados INTEGER DEFAULT 0,
-    tipo_sugerencia TEXT DEFAULT 'ancla_narrativa'
+    tipo_sugerencia TEXT DEFAULT 'ancla_narrativa',
+    fuente TEXT DEFAULT '',
+    proveedor TEXT DEFAULT '',
+    modelo TEXT DEFAULT ''
 );
 """
 
@@ -91,6 +94,20 @@ CREATE_INDEX_CACHE_CATEGORIA_TIPO = """
 CREATE INDEX IF NOT EXISTS idx_cache_categoria_tipo ON Sugerencias_Cache_Local (categoria, tipo_sugerencia);
 """
 
+CREATE_TABLE_PROVEEDORES_IA = """
+CREATE TABLE IF NOT EXISTS Proveedores_IA (
+    proveedor TEXT PRIMARY KEY,
+    posicion INTEGER NOT NULL,
+    habilitado INTEGER DEFAULT 1,
+    api_key TEXT DEFAULT '',
+    modelo TEXT DEFAULT '',
+    pausa_hasta REAL DEFAULT 0,
+    pausa_tipo TEXT DEFAULT '',
+    pausa_detalle TEXT DEFAULT '',
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+"""
+
 ALL_TABLE_STATEMENTS = [
     CREATE_TABLE_CONFIGURACION,
     CREATE_TABLE_LOG_CHAT,
@@ -101,6 +118,7 @@ ALL_TABLE_STATEMENTS = [
     CREATE_INDEX_VALIDACIONES_SUGERENCIA,
     CREATE_TABLE_CACHE_SUGERENCIAS,
     CREATE_INDEX_CACHE_CATEGORIA_TIPO,
+    CREATE_TABLE_PROVEEDORES_IA,
 ]
 
 
@@ -126,6 +144,18 @@ class UserConfigModel(BaseModel):
     updated_at: Optional[datetime] = None
 
 
+class ProviderConfigModel(BaseModel):
+    """Configuración guardada de un proveedor de IA (la clave nunca sale por la API)."""
+    proveedor: str
+    posicion: int
+    habilitado: bool = True
+    api_key: str = ""
+    modelo: str = ""
+    pausa_hasta: float = 0.0
+    pausa_tipo: str = ""
+    pausa_detalle: str = ""
+
+
 class ChatMessageModel(BaseModel):
     """Modelo para un mensaje individual interceptado de YouTube Live."""
     id: Optional[int] = None
@@ -136,7 +166,7 @@ class ChatMessageModel(BaseModel):
 
 
 class SuggestionModel(BaseModel):
-    """Modelo para una sugerencia emitida por Gemini LLM."""
+    """Modelo para una sugerencia emitida hacia OBS (IA, caché o banco semilla)."""
     id: Optional[int] = None
     sesion_id: str
     timestamp: Optional[datetime] = None
@@ -144,6 +174,9 @@ class SuggestionModel(BaseModel):
     texto_sugerencia: str
     tokens_usados: int = 0
     tipo_sugerencia: str = "ancla_narrativa"
+    fuente: str = ""
+    proveedor: str = ""
+    modelo: str = ""
 
 
 class ValidationModel(BaseModel):

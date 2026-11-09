@@ -103,7 +103,6 @@ async def seed_data():
 
     # 2. Configurar usuario con parámetros óptimos de demostración
     config_updates = {
-        "api_key": "AIzaSy_DEMO_VERIFIED_KEY_PRECONFIGURED",
         "tiempo_inactividad_chat": 30,
         "tiempo_inactividad_voz": 10,
         "cooldown_segundos": 45,
@@ -151,7 +150,7 @@ async def seed_data():
     print(f"  • Sugerencias Aceptadas:   {metrics['total_aceptadas']} ({metrics['tasa_aceptacion_pct']}%)")
     print(f"  • Sugerencias Ignoradas:   {metrics['total_ignoradas']}")
     print(f"  • Score Promedio:          {metrics['promedio_similitud']}")
-    print(f"  • Clave Configurada:       {'Sí' if cfg.api_key else 'No'}")
+    print("  • Claves de IA:            se configuran en /config (Proveedores de IA)")
     print("=" * 65)
     print("\n🚀 ¡Todo listo! Al iniciar la app con 'python run.py':")
     print("  1. Abre http://localhost:8000/config para ver el Dashboard con los datos cargados.")

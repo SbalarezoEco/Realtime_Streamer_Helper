@@ -74,6 +74,9 @@ async def connect_chat(payload: ConnectChatRequest, request: Request):
     chat_service: YouTubeChatService = request.app.state.chat_service
     try:
         result = await chat_service.start(payload.url_or_id)
+        viewer_service = getattr(request.app.state, "viewer_service", None)
+        if viewer_service is not None and result.get("video_id"):
+            await viewer_service.start(result["video_id"])
         return result
     except ValueError as val_err:
         raise HTTPException(status_code=400, detail=str(val_err))
@@ -90,6 +93,9 @@ async def disconnect_chat(request: Request):
     """Desconecta el asistente del chat de YouTube."""
     chat_service: YouTubeChatService = request.app.state.chat_service
     result = await chat_service.stop()
+    viewer_service = getattr(request.app.state, "viewer_service", None)
+    if viewer_service is not None:
+        await viewer_service.stop()
     return result
 
 
@@ -105,7 +111,8 @@ async def get_chat_status(request: Request):
         "is_service_running": chat_service.is_running,
         "video_id": state.youtube_video_id,
         "total_messages_in_window": len(recent_messages),
-        "recent_messages": recent_messages
+        "recent_messages": recent_messages,
+        "viewers": state.get_viewers_summary()
     }
 
 
@@ -232,6 +239,7 @@ async def trigger_suggestion_now(request: Request):
 
     trigger_service: TriggerService = request.app.state.trigger_service
     config = await get_user_config()
+    state.stream_category = config.categoria_stream or state.stream_category
     result = await trigger_service.fire_trigger(language=config.idioma, is_manual=True)
 
     if not result:
@@ -246,7 +254,7 @@ async def trigger_suggestion_now(request: Request):
 
 @router.post("/session/analyze")
 async def analyze_session(payload: AnalyzeSessionRequest, request: Request):
-    """Ejecuta el análisis post-stream de la sesión mediante Gemini Flash."""
+    """Ejecuta el análisis post-stream de la sesión con la cola de IA (o el informe local)."""
     state: AppStateManager = request.app.state.manager
     target_id = payload.session_id or state.session_id
 
@@ -326,7 +334,7 @@ async def demo_simulate_chat(payload: SimulateChatPayload, request: Request):
         "event": "chat_message",
         "author": author,
         "text": text,
-        "viewers": state.concurrent_viewers or 18,
+        "viewers": state.concurrent_viewers,
         "timestamp": "Ahora"
     })
 

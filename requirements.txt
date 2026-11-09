@@ -1,16 +1,26 @@
-fastapi<0.100.0
+# Servidor web y validación (el código usa Pydantic v2 y pydantic-settings)
+fastapi>=0.110.0,<1.0
 uvicorn[standard]>=0.29.0
-pydantic<2.0.0
+pydantic>=2.5,<3
+pydantic-settings>=2.2
+python-dotenv>=1.0.1
+websockets>=12.0
+
+# Base de datos local
 aiosqlite>=0.20.0
+
+# Chat de YouTube (sin API key) y llamadas HTTP a las IAs y al contador de espectadores
 pytchat>=0.5.5
-google-genai>=1.0.0
-faster-whisper>=1.0.0
-sentence-transformers>=2.6.0
+httpx>=0.27.0
+
+# Audio: micrófono (PortAudio viene incluido en Windows; en Linux: sudo apt install libportaudio2)
 sounddevice>=0.4.6
 numpy>=1.26.0
-websockets>=12.0
-jinja2>=3.1.3
-python-dotenv>=1.0.1
+
+# Transcripción de 30 s tras cada sugerencia (servicio web gratuito de Google Speech, sin clave).
+# En Windows y Linux x86_64 trae su propio FLAC; en Linux ARM: sudo apt install flac
+SpeechRecognition>=3.11.0
+
+# Pruebas
 pytest>=8.0.0
 pytest-asyncio>=0.23.0
-httpx>=0.27.0

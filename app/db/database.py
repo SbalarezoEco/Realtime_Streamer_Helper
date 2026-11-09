@@ -5,15 +5,16 @@ from contextlib import asynccontextmanager
 from typing import AsyncGenerator
 import aiosqlite
 
-from app.core.config import get_settings
+from app.core.config import get_settings, resolve_project_path
+from app.core.llm_catalog import PROVIDERS, DEFAULT_ORDER
 from app.core.logging_config import logger
 from app.db.models import ALL_TABLE_STATEMENTS
 
 
 def get_db_path() -> str:
-    """Retorna la ruta absoluta o relativa a la base de datos."""
+    """Retorna la ruta absoluta a la base de datos (las relativas parten de la raíz del proyecto)."""
     settings = get_settings()
-    return settings.database_path
+    return resolve_project_path(settings.database_path)
 
 
 @asynccontextmanager
@@ -22,10 +23,10 @@ async def get_db_connection(db_path: str | None = None) -> AsyncGenerator[aiosql
     
     Aplica modo WAL (Write-Ahead Logging) y claves foráneas para rendimiento concurrente.
     """
-    path = db_path or get_db_path()
-    
+    path = resolve_project_path(db_path) if db_path else get_db_path()
+
     # Asegurar que el directorio contenedor exista
-    db_dir = os.path.dirname(path)
+    db_dir = os.path.dirname(path) if path != ":memory:" else ""
     if db_dir and not os.path.exists(db_dir):
         os.makedirs(db_dir, exist_ok=True)
 
@@ -39,7 +40,7 @@ async def get_db_connection(db_path: str | None = None) -> AsyncGenerator[aiosql
 
 async def init_db(db_path: str | None = None) -> None:
     """Inicializa la base de datos SQLite, creando tablas, índices y registro por defecto."""
-    path = db_path or get_db_path()
+    path = resolve_project_path(db_path) if db_path else get_db_path()
     logger.info(f"Inicializando base de datos SQLite en: {path}")
 
     async with get_db_connection(path) as db:
@@ -49,11 +50,10 @@ async def init_db(db_path: str | None = None) -> None:
         await db.commit()
 
         # Migración suave para columnas nuevas en tablas preexistentes
-        try:
-            await db.execute("ALTER TABLE Configuracion_Usuario ADD COLUMN categoria_stream TEXT DEFAULT 'gaming_general';")
-            await db.commit()
-        except Exception:
-            pass  # Columna ya existente
+        await _add_column_if_missing(db, "Configuracion_Usuario", "categoria_stream", "TEXT DEFAULT 'gaming_general'")
+        await _add_column_if_missing(db, "Registro_Sugerencias_LLM", "fuente", "TEXT DEFAULT ''")
+        await _add_column_if_missing(db, "Registro_Sugerencias_LLM", "proveedor", "TEXT DEFAULT ''")
+        await _add_column_if_missing(db, "Registro_Sugerencias_LLM", "modelo", "TEXT DEFAULT ''")
 
         # Comprobar si ya existe una configuración de usuario
         async with db.execute("SELECT COUNT(*) AS total FROM Configuracion_Usuario") as cursor:
@@ -73,7 +73,7 @@ async def init_db(db_path: str | None = None) -> None:
             await db.execute(
                 insert_sql,
                 (
-                    settings.gemini_api_key,
+                    "",  # Las claves de IA viven en Proveedores_IA
                     settings.default_chat_inactivity_seconds,
                     settings.default_voice_inactivity_seconds,
                     "gemini-2.5-flash",
@@ -88,6 +88,9 @@ async def init_db(db_path: str | None = None) -> None:
             )
             await db.commit()
             logger.info("Registro de configuración inicial creado exitosamente.")
+
+        # Proveedores de IA: crear los que falten y mover la clave antigua de Gemini a su fila
+        await _seed_providers(db)
 
         # Inicializar el Banco Semilla Offline en la tabla de caché si está vacía
         async with db.execute("SELECT COUNT(*) AS total FROM Sugerencias_Cache_Local") as cursor:
@@ -117,3 +120,81 @@ async def init_db(db_path: str | None = None) -> None:
                 logger.warning(f"No se pudo sembrar el banco local: {seed_err}")
 
     logger.info("Base de datos SQLite inicializada y lista.")
+
+
+async def _add_column_if_missing(db: aiosqlite.Connection, table: str, column: str, definition: str) -> None:
+    """Agrega una columna a una tabla existente solo si todavía no está."""
+    async with db.execute(f"PRAGMA table_info({table});") as cursor:
+        existing = {row["name"] for row in await cursor.fetchall()}
+    if column not in existing:
+        await db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition};")
+        await db.commit()
+
+
+async def _seed_providers(db: aiosqlite.Connection) -> None:
+    """Crea las filas de los 4 proveedores y migra claves existentes (una sola transacción).
+
+    - La clave de Gemini guardada en la versión anterior (Configuracion_Usuario.api_key) pasa a la
+      fila de Gemini y se borra de la tabla antigua para que el secreto no quede duplicado.
+    - Las claves del .env solo rellenan proveedores que todavía no tienen clave guardada.
+    """
+    settings = get_settings()
+    env_keys = {
+        "gemini": settings.gemini_api_key,
+        "claude": settings.anthropic_api_key,
+        "groq": settings.groq_api_key,
+        "openai": settings.openai_api_key,
+    }
+
+    async with db.execute("SELECT proveedor, posicion, api_key FROM Proveedores_IA;") as cursor:
+        rows = await cursor.fetchall()
+    existing = {row["proveedor"]: row for row in rows}
+    next_position = max((row["posicion"] for row in rows), default=-1) + 1
+
+    async with db.execute(
+        "SELECT api_key FROM Configuracion_Usuario ORDER BY id ASC LIMIT 1;"
+    ) as cursor:
+        legacy_row = await cursor.fetchone()
+    legacy_gemini_key = (legacy_row["api_key"] or "").strip() if legacy_row else ""
+
+    await db.execute("BEGIN IMMEDIATE;")
+    try:
+        for provider_id in DEFAULT_ORDER:
+            spec = PROVIDERS[provider_id]
+            if provider_id not in existing:
+                await db.execute(
+                    "INSERT INTO Proveedores_IA (proveedor, posicion, habilitado, api_key, modelo) "
+                    "VALUES (?, ?, 1, '', ?);",
+                    (provider_id, next_position, spec.modelo_por_defecto),
+                )
+                next_position += 1
+                current_key = ""
+            else:
+                current_key = (existing[provider_id]["api_key"] or "").strip()
+
+            seed_key = ""
+            if provider_id == "gemini" and legacy_gemini_key:
+                seed_key = legacy_gemini_key
+            elif env_keys.get(provider_id):
+                seed_key = env_keys[provider_id]
+            if seed_key and not current_key:
+                await db.execute(
+                    "UPDATE Proveedores_IA SET api_key = ?, updated_at = CURRENT_TIMESTAMP WHERE proveedor = ?;",
+                    (seed_key, provider_id),
+                )
+
+        if legacy_gemini_key:
+            await db.execute("UPDATE Configuracion_Usuario SET api_key = '';")
+            logger.info("Clave de Gemini de la versión anterior migrada a la tabla de proveedores.")
+
+        # Modelos que ya no están en el catálogo vuelven al modelo por defecto
+        for provider_id, spec in PROVIDERS.items():
+            placeholders = ",".join("?" for _ in spec.modelos)
+            await db.execute(
+                f"UPDATE Proveedores_IA SET modelo = ? WHERE proveedor = ? AND modelo NOT IN ({placeholders});",
+                (spec.modelo_por_defecto, provider_id, *spec.modelos),
+            )
+        await db.commit()
+    except Exception:
+        await db.rollback()
+        raise

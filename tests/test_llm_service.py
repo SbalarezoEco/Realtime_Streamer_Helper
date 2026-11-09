@@ -1,61 +1,55 @@
-"""Pruebas unitarias para el servicio LLM de Google Gemini y cálculo de similitud."""
+"""Pruebas unitarias del servicio de IA (cola de proveedores) y del cálculo de similitud local."""
 
 import pytest
-from unittest.mock import MagicMock, patch
 from app.services.llm_service import LLMService
+from tests.llm_fakes import FakeProviders, make_router, ok
 
 
 @pytest.mark.asyncio
 async def test_llm_adaptive_prompting_solo_streamer():
     """Valida que con 0 o 1 espectador se genere un ancla narrativa sin preguntas al chat."""
-    service = LLMService(api_key="")
-    service.api_key = "mock_key"
-
-    mock_response = MagicMock()
-    mock_response.text = "Pensando en voz alta: deberíamos explorar la cueva antes de que anochezca en el mapa."
-    mock_response.usage_metadata.total_token_count = 35
-
-    mock_client = MagicMock()
-    mock_client.models.generate_content.return_value = mock_response
-    service._client = mock_client
+    fake = FakeProviders({"gemini": ok("gemini", {
+        "anclas": ["Pensando en voz alta: deberíamos explorar la cueva antes de que anochezca en el mapa."],
+        "rompehielos": ["¿Qué harían ustedes en esta situación del juego?"],
+    })})
+    service = make_router(["gemini"], fake=fake)
 
     result = await service.generate_suggestion(viewers=0, recent_chat=[])
     assert result["tipo"] == "ancla_narrativa"
     assert "Pensando en voz alta" in result["texto"]
-    assert result["tokens_usados"] == 35
+    assert result["tokens_usados"] == 50
+    assert result["proveedor"] == "gemini"
 
 
 @pytest.mark.asyncio
 async def test_llm_adaptive_prompting_active_stream():
     """Valida que con 2 o más espectadores se genere un rompehielos para dinamizar el chat."""
-    service = LLMService(api_key="")
-    service.api_key = "mock_key"
-
-    mock_response = MagicMock()
-    mock_response.text = "Oigan en el chat, ¿ustedes elegirían la espada de fuego o el escudo de hielo?"
-    mock_response.usage_metadata.total_token_count = 28
-
-    mock_client = MagicMock()
-    mock_client.models.generate_content.return_value = mock_response
-    service._client = mock_client
+    fake = FakeProviders({"claude": ok("claude", {
+        "anclas": ["Me acuerdo de mi primera partida en esta zona del mapa."],
+        "rompehielos": ["Oigan en el chat, ¿ustedes elegirían la espada de fuego o el escudo de hielo?"],
+    })})
+    service = make_router(["claude"], fake=fake)
 
     recent_chat = [{"autor": "Viewer1", "texto": "buena partida"}]
     result = await service.generate_suggestion(viewers=5, recent_chat=recent_chat)
     assert result["tipo"] == "rompehielos"
     assert "Oigan en el chat" in result["texto"]
-    assert result["tokens_usados"] == 28
+    assert result["proveedor"] == "claude"
+    # El contexto del chat viaja en el prompt
+    assert "buena partida" in fake.requests[0].content.decode("utf-8")
 
 
 @pytest.mark.asyncio
 async def test_llm_fallback_when_no_api_key():
     """Asegura que si no hay API Key configurada, devuelva sugerencias predeterminadas sin crashear."""
     service = LLMService(api_key="")
-    assert service._client is None
+    assert not service.has_available_provider()
 
     # Modo solo
     res_solo = await service.generate_suggestion(viewers=1, recent_chat=[])
     assert res_solo["tipo"] == "ancla_narrativa"
     assert len(res_solo["texto"]) > 10
+    assert res_solo["proveedor"] is None
 
     # Modo con audiencia
     res_group = await service.generate_suggestion(viewers=10, recent_chat=[])

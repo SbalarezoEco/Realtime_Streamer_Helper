@@ -19,6 +19,7 @@ from app.services.llm_service import LLMService
 from app.services.validator_service import ValidatorService
 from app.services.trigger_service import TriggerService
 from app.services.post_stream_service import PostStreamService
+from app.services.viewer_service import ViewerCountService
 from app.api.websockets import ws_manager
 from app.api.routes_stream import router as stream_router
 from app.api.routes_config import router as config_router
@@ -30,7 +31,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     logger.info("Iniciando Realtime Streamer Helper...")
     settings = get_settings()
 
-    # 1. Inicializar base de datos SQLite y tablas
+    # 1. Inicializar base de datos SQLite y tablas (incluye migración de claves de IA)
     await init_db(settings.database_path)
 
     # 2. Inicializar el gestor de estado en memoria si no está presente
@@ -48,7 +49,18 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         app.state.whisper_service = AcousticTranscriptionService()
 
     if not hasattr(app.state, "llm_service") or app.state.llm_service is None:
-        app.state.llm_service = LLMService(settings.gemini_api_key)
+        app.state.llm_service = LLMService()
+
+    # Cargar la cola de IA guardada (orden, claves, modelos y pausas vigentes) y persistir pausas
+    try:
+        from app.db.crud import get_provider_configs, save_provider_pause
+        app.state.llm_service.apply_saved_configs(await get_provider_configs(), restore_pauses=True)
+        app.state.llm_service.set_pause_persistence(
+            lambda pid, until, kind, detail: save_provider_pause(pid, until, kind, detail)
+        )
+        logger.info(f"Cola de IA cargada: {app.state.llm_service.summary()['texto']}")
+    except Exception as llm_err:
+        logger.warning(f"No se pudo cargar la cola de IA guardada: {llm_err}")
 
     if not hasattr(app.state, "validator_service") or app.state.validator_service is None:
         app.state.validator_service = ValidatorService(
@@ -68,6 +80,9 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     if not hasattr(app.state, "post_stream_service") or app.state.post_stream_service is None:
         app.state.post_stream_service = PostStreamService(app.state.llm_service)
 
+    if not hasattr(app.state, "viewer_service") or app.state.viewer_service is None:
+        app.state.viewer_service = ViewerCountService(app.state.manager)
+
     # 4. Cargar mensajes recientes de la última sesión registrada en la ventana deslizante
     try:
         from app.db.crud import get_latest_session_id, get_recent_chat_messages
@@ -80,20 +95,8 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     except Exception as seed_err:
         logger.debug(f"No se pudieron precargar mensajes recientes: {seed_err}")
 
-    # 5. Precargar búfer dinámico de sugerencias inicial (Salvaguarda t=0 en memoria)
-    try:
-        from app.core.seed_bank import get_seed_suggestions
-        app.state.manager.add_buffered_suggestions(
-            "ancla_narrativa",
-            get_seed_suggestions("gaming_general", "ancla_narrativa")[:5]
-        )
-        app.state.manager.add_buffered_suggestions(
-            "rompehielos",
-            get_seed_suggestions("gaming_general", "rompehielos")[:5]
-        )
-        logger.info("Búfer dinámico de sugerencias inicializado con salvaguarda de t=0.")
-    except Exception as buf_err:
-        logger.debug(f"No se pudo precargar búfer inicial: {buf_err}")
+    # 5. El búfer dinámico se llena con IA al iniciar la sesión; mientras tanto (y si no hay IA)
+    #    responden al instante la caché SQLite y el banco semilla.
 
     logger.info("Todos los servicios del asistente han sido inyectados en el ciclo de vida.")
 
@@ -109,6 +112,12 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
 
     if hasattr(app.state, "chat_service") and app.state.chat_service.is_running:
         await app.state.chat_service.stop()
+
+    if hasattr(app.state, "viewer_service") and app.state.viewer_service.is_running:
+        await app.state.viewer_service.stop()
+
+    if hasattr(app.state, "llm_service"):
+        await app.state.llm_service.aclose()
 
     if hasattr(app.state, "manager") and app.state.manager.is_session_active:
         await app.state.manager.stop_session()
@@ -132,7 +141,7 @@ def create_app() -> FastAPI:
     app.state.chat_service = YouTubeChatService(app.state.manager)
     app.state.audio_service = AudioService(app.state.manager)
     app.state.whisper_service = AcousticTranscriptionService()
-    app.state.llm_service = LLMService(settings.gemini_api_key)
+    app.state.llm_service = LLMService()
     app.state.validator_service = ValidatorService(
         state_manager=app.state.manager,
         audio_service=app.state.audio_service,
@@ -145,12 +154,14 @@ def create_app() -> FastAPI:
         validator_service=app.state.validator_service
     )
     app.state.post_stream_service = PostStreamService(app.state.llm_service)
+    app.state.viewer_service = ViewerCountService(app.state.manager)
 
-    # Middleware CORS
+    # Middleware CORS: el panel y el widget usan el mismo origen y no lo necesitan. Solo se
+    # aceptan orígenes locales para que una web externa no pueda cambiar o borrar claves.
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=["*"],
-        allow_credentials=True,
+        allow_origin_regex=r"^https?://(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$",
+        allow_credentials=False,
         allow_methods=["*"],
         allow_headers=["*"],
     )
@@ -213,7 +224,8 @@ def create_app() -> FastAPI:
                 "event": "initial_state",
                 "state": initial_state,
                 "video_id": app.state.manager.youtube_video_id,
-                "recent_messages": app.state.manager.get_sliding_window()
+                "recent_messages": app.state.manager.get_sliding_window(),
+                "ia": app.state.llm_service.summary()
             })
 
             while True:
@@ -242,7 +254,8 @@ def create_app() -> FastAPI:
                 "is_running": audio_service.is_running,
                 "is_mic_active": state.is_mic_active
             },
-            "websockets": ws_manager.get_connection_counts()
+            "websockets": ws_manager.get_connection_counts(),
+            "ia": request.app.state.llm_service.summary()
         }
 
     # Manejador global de excepciones

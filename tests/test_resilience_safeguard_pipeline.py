@@ -8,6 +8,7 @@ from app.services.trigger_service import TriggerService
 from app.services.validator_service import ValidatorService
 from app.db.database import init_db
 from app.db.crud import get_next_cached_suggestion, save_cached_suggestions
+from tests.llm_fakes import FakeProviders, make_router, error
 
 
 @pytest.mark.asyncio
@@ -59,10 +60,11 @@ async def test_safeguard_layer2_batch_generation_replenishes_buffer(tmp_path):
     mock_batch = {
         "anclas": ["Ancla Lote 1", "Ancla Lote 2", "Ancla Lote 3"],
         "rompehielos": ["Rompehielos Lote 1", "Rompehielos Lote 2", "Rompehielos Lote 3"],
+        "proveedor": "gemini",
+        "modelo": "gemini-3.6-flash",
         "is_429": False
     }
     llm_service.generate_suggestion_batch = AsyncMock(return_value=mock_batch)
-    llm_service._client = MagicMock()
 
     validator_mock = MagicMock(spec=ValidatorService)
     ws_mock = AsyncMock()
@@ -79,6 +81,8 @@ async def test_safeguard_layer2_batch_generation_replenishes_buffer(tmp_path):
     assert event is not None
     assert event["texto"] == "Rompehielos Lote 1"
     assert event["fuente"] == "gemini_batch"
+    assert event["proveedor"] == "gemini"
+    assert event["modelo"] == "gemini-3.6-flash"
 
     # Verificar que el resto de las sugerencias quedaron en el búfer para el resto del stream
     assert state.get_buffer_counts()["rompehielos"] == 2
@@ -90,8 +94,8 @@ async def test_safeguard_layer2_batch_generation_replenishes_buffer(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_safeguard_layer3_circuit_breaker_on_429_uses_sqlite_cache(tmp_path):
-    """Asegura que si Gemini responde 429 (Cuota Agotada), abra el Circuit Breaker y use la caché SQLite sin crashear."""
+async def test_safeguard_layer3_provider_pause_on_429_uses_sqlite_cache(tmp_path):
+    """Si el único proveedor responde 429 (cuota agotada), queda en pausa y se usa la caché SQLite sin crashear."""
     db_file = str(tmp_path / "test_pipeline.db")
     await init_db(db_file)
 
@@ -104,15 +108,9 @@ async def test_safeguard_layer3_circuit_breaker_on_429_uses_sqlite_cache(tmp_pat
     await state.start_session("session_429_test")
     state.concurrent_viewers = 0
 
-    llm_service = LLMService(api_key="mock_key")
-    # Simular error 429
-    llm_service.generate_suggestion_batch = AsyncMock(return_value={
-        "anclas": [],
-        "rompehielos": [],
-        "error": "ResourceExhausted: 429 Quota Exceeded",
-        "is_429": True
-    })
-    llm_service._client = MagicMock()
+    # Gemini responde 429 (cuota agotada) a nivel HTTP
+    fake = FakeProviders({"gemini": error(429, "ResourceExhausted: 429 Quota Exceeded", code="RESOURCE_EXHAUSTED")})
+    llm_service = make_router(["gemini"], fake=fake)
 
     validator_mock = MagicMock(spec=ValidatorService)
     ws_mock = AsyncMock()
@@ -127,9 +125,11 @@ async def test_safeguard_layer3_circuit_breaker_on_429_uses_sqlite_cache(tmp_pat
 
     event = await trigger.fire_trigger(language="es")
     assert event is not None
-    # El Circuit Breaker debe haberse disparado
-    assert state.circuit_breaker_status == "OPEN"
-    assert state.quota_exhausted
+    # Solo Gemini queda en pausa por límite de uso (no hay circuito global)
+    gemini = {p["id"]: p for p in llm_service.provider_status()}["gemini"]
+    assert gemini["estado"] == "en_pausa"
+    assert gemini["pausa"]["tipo"].startswith("limite")
+    assert not llm_service.has_available_provider()
     # Debe haber servido la sugerencia desde la caché de SQLite
     assert event["fuente"] == "sqlite_cache"
     assert isinstance(event["texto"], str) and len(event["texto"]) > 10

@@ -1,45 +1,80 @@
 # Realtime Streamer Helper 🎙️🤖
 
-Asistente conversacional inteligente y ultraligero para micro-streamers en **YouTube Live** y **OBS Studio**. El sistema monitorea en tiempo real la inactividad del chat y del micrófono del streamer para ofrecer sugerencias de interacción (rompehielos, anclas narrativas y trivias) generadas por IA (Google Gemini Flash) con validación acústica local (Whisper y Embeddings Semánticos).
+Asistente conversacional ligero para micro-streamers en **YouTube Live** y **OBS Studio**. Vigila a la vez el chat y tu micrófono; cuando los dos llevan un rato en silencio, muestra en OBS una sugerencia para retomar la conversación (rompehielos, anclas narrativas o trivias). Las sugerencias las genera la IA que elijas (**Gemini, Groq, Claude o ChatGPT**, en el orden que quieras) y, si ninguna responde, salen de una caché local y de un banco semilla, así que OBS nunca se queda sin sugerencia.
+
+---
+
+## 🧭 Qué funciona en tu PC y qué usa internet
+
+| Parte | Dónde se ejecuta | Coste |
+| :--- | :--- | :--- |
+| Panel `/config`, widget de OBS `/widget`, WebSockets | Tu PC (FastAPI local) | Gratis |
+| Detección de voz / silencio (energía RMS del micrófono) | Tu PC | Gratis, <0.5 % de CPU |
+| Validación: ¿el streamer usó la sugerencia? (similitud de textos) | Tu PC | Gratis, sin red |
+| Caché de sugerencias, historial, configuración y claves | Tu PC (SQLite) | Gratis |
+| Banco semilla de 53 sugerencias | Tu PC | Gratis |
+| Chat en vivo de YouTube (`pytchat`) | Internet (YouTube), sin clave | Gratis, sin cuota de Google |
+| Número de espectadores en vivo | Internet (YouTube), sin clave | Gratis, sin cuota de Google |
+| Transcripción de 30 s tras cada sugerencia | Internet (servicio web de Google Speech, vía `SpeechRecognition`) | Gratis, sin clave |
+| Generación de sugerencias e informe post-stream | Internet: Gemini, Groq, Claude o ChatGPT | Gemini y Groq tienen capa gratuita; Claude y ChatGPT cobran por uso |
 
 ---
 
 ## 🌟 Características Principales
 
-- **100% Gratuito (Zero-Cost Stack):** Funciona íntegramente con servicios y modelos gratuitos (Gemini Free Tier, Whisper local por CPU, captura de YouTube sin cuotas de API de pago).
-- **Gatillo de Inactividad Dual (Dual Trigger):** Detecta cuando el chat guarda silencio y el streamer calla para emitir sugerencias contextualmente oportunas.
-- **Conciencia de Audiencia:**
-  - *0 a 1 espectadores:* Anclas narrativas y monólogos reflexivos en voz alta.
-  - *2 o más espectadores:* Rompehielos interactivos, trivias y preguntas directas.
-- **Eficiencia Acústica Extrema:**
-  - *Modo Rendimiento Máximo:* VAD por energía RMS (<0.5% CPU). Whisper se activa únicamente durante 30 segundos tras cada sugerencia para comprobar si el streamer la aceptó.
-  - *Modo Transcripción Total:* Transcripción continua para registro íntegro de la sesión.
-- **Arquitectura de Salvaguarda en 5 Capas (Zero-Failure Safeguard):**
-  - *Búfer Dinámico en Memoria:* Entrega instantánea (0ms) sin realizar llamadas de red.
-  - *Generación por Lote (Batch Prompting):* 1 sola petición a Gemini (1 RPD) genera 10-14 sugerencias de alta densidad, multiplicando por 10 el rendimiento de la cuota gratuita.
-  - *Circuit Breaker Proactivo:* Bloquea reintentos ante errores `429 (ResourceExhausted)` o `503 (Unavailable)` para no quemar la cuota diaria y activa el modo de ahorro sin interrupción visual en OBS.
-  - *Caché Persistente en SQLite:* Tabla `Sugerencias_Cache_Local` que reutiliza sugerencias exitosas de transmisiones anteriores según la temática del juego.
-  - *Banco Semilla Frío Offline:* 53 disparadores conversacionales pre-empaquetados y clasificados por categoría (competitivo, historia, charla, dev, general) disponibles desde el segundo 0 ($t=0$).
-  - *Validación 100% Local:* Eliminación total de llamadas a la nube para embeddings en la verificación acústica, ahorrando el 50% de las peticiones diarias.
-- **Selector de Micrófono & VU-Meter en Vivo:** Selección precisa del dispositivo de entrada y calibración gráfica del umbral de ruido.
-- **Anti-Spam & Smart Backoff:** Cooldown configurable y retroceso inteligente si se ignoran sugerencias consecutivas.
-- **Canales WebSockets Segmentados (Cero Lag en OBS):**
-  - `/ws/widget`: Canal exclusivo para el Browser Source de OBS Studio (recibe únicamente las sugerencias, sin tráfico de telemetría).
-  - `/ws/dashboard`: Canal para el panel web (recibe chat en vivo, métricas de audio RMS y estado de conexión).
-- **Widget Optimizado para OBS Studio (`/widget`):** Browser Source con fondo 100% transparente, tipografía de alto contraste, animación suave y alerta sonora sutil (chime opcional).
-- **Análisis Asíncrono Post-Stream (`/analisis-post-stream`):** Resumen integral de la sesión con métricas de retención, tasa de sugerencias aceptadas y recomendaciones para el siguiente directo.
+- **Gatillo de Inactividad Dual:** se activa cuando el chat y el micrófono llevan en silencio el tiempo configurado (con *cooldown* y retroceso si ignoras varias sugerencias seguidas).
+- **Conciencia de Audiencia con espectadores reales:** la app lee cada minuto cuántas personas ven el directo.
+  - *0 a 1 espectadores (modo solo):* anclas narrativas para pensar en voz alta.
+  - *2 o más (modo comunidad):* rompehielos, trivias y preguntas al chat.
+  - El panel muestra el número, cuándo se actualizó y avisa si el dato es antiguo, si el canal oculta el contador o si el directo terminó. Al cambiar de directo no se reutiliza el número del anterior.
+- **Proveedores de IA con orden de respaldo (ver abajo):** Gemini, Groq, Claude y ChatGPT como tarjetas fijas que se ordenan arrastrando.
+- **Salvaguarda en capas (OBS nunca se queda sin sugerencia):**
+  1. *Búfer en memoria:* entrega instantánea. Cada sugerencia guarda qué IA y qué modelo la generó.
+  2. *Cola de IA por lotes:* 1 sola llamada genera ~10 sugerencias. Si la IA tarda más de 3 s, se muestra ya una sugerencia local y el lote llega en segundo plano.
+  3. *Caché SQLite:* reutiliza sugerencias de directos anteriores de la misma categoría.
+  4. *Banco semilla offline:* 53 sugerencias por categoría y tamaño de audiencia, disponibles desde el segundo 0.
+- **Validación local de la sugerencia:** tras cada sugerencia se transcriben 30 s de tu voz y se compara con la sugerencia en tu PC para medir la tasa de aceptación.
+- **Selector de micrófono y VU-meter en vivo** para calibrar el umbral de ruido.
+- **Canales WebSocket separados:** `/ws/widget` (OBS, solo sugerencias) y `/ws/dashboard` (panel: chat, audio, espectadores y estado de la IA).
+- **Widget para OBS (`/widget`):** fondo transparente, texto de alto contraste y aviso sonoro opcional.
+- **Informe post-stream:** resumen con métricas, tasa de aceptación y consejos. Usa la misma cola de IA; sin IA genera un informe local.
+
+---
+
+## 🔑 Proveedores de IA y orden de respaldo
+
+En `/config`, sección **Proveedores de IA y orden de respaldo**:
+
+1. Cada proveedor (Gemini, Groq, Claude, ChatGPT) es una tarjeta fija: **no se escribe ningún nombre**.
+2. Arrastra las tarjetas (⠿) o usa las flechas ↑/↓ para cambiar el orden. **El orden se guarda al soltar** y se mantiene al reiniciar.
+3. Cada tarjeta tiene su clave (oculta), su modelo (lista cerrada), un interruptor para activarla y un botón **Probar** que comprueba clave y modelo **sin generar texto** (no gasta cuota).
+4. Las claves se guardan solo en tu PC y la API nunca las devuelve.
+
+Cuando un proveedor falla, se salta al siguiente y ese proveedor queda en pausa según el motivo:
+
+| Motivo detectado | Pausa |
+| :--- | :--- |
+| Tráfico elevado (503, 529, sobrecarga) | Unos minutos (2 min, creciendo hasta 15 min) |
+| Límite de uso / cuota de 5 h / cuota diaria / cuota semanal (429) | El tiempo que indique el proveedor (cabeceras o mensaje). Si no indica nada: 1 min, creciendo hasta 15 min (o hasta 1 h si menciona cuota diaria, de 5 h o semanal). Nunca se suponen horas o días sin que el proveedor lo diga. |
+| Sin saldo o créditos | Se vuelve a comprobar cada hora (o al pulsar «Probar») |
+| Clave inválida / modelo no disponible | Hasta que cambies la clave o el modelo, o pulses «Probar» |
+| Respuesta malformada | 1 min |
+| Sin conexión / sin respuesta a tiempo | 30 s, creciendo hasta 5 min |
+
+Cada llamada tiene un tiempo máximo (20 s para sugerencias, 45 s para el informe) y cada cadena prueba cada proveedor como máximo una vez. Las pausas se guardan y se respetan tras reiniciar. El panel muestra qué IA está respondiendo, cuál generó la última sugerencia y cuándo vuelve cada proveedor en pausa.
+
+> Las cuotas de 5 h y semanales son propias de las suscripciones (Claude Pro, ChatGPT Plus). Las claves API cobran por uso y no siempre dicen qué límite se agotó: por eso la app usa la espera que indica el proveedor y, si no la indica, una pausa corta.
 
 ---
 
 ## 🛠️ Stack Tecnológico
 
 - **Backend:** Python 3.10+, FastAPI, `asyncio`, Uvicorn.
-- **Conectividad:** WebSockets nativos de alto rendimiento segmentados por rol.
-- **Ingesta de Chat:** `pytchat` (streaming asíncrono en vivo de YouTube sin cuota API) con parser inteligente de URLs.
-- **IA en la Nube:** Google Gemini Flash (`google-genai` SDK).
-- **IA Local:** `faster-whisper` (`compute_type="int8"` en CPU) y `sentence-transformers` (`all-MiniLM-L6-v2`).
-- **Base de Datos:** SQLite asíncrono con `aiosqlite` en modo WAL.
-- **Frontend:** HTML5, CSS3, Vanilla JavaScript (sin frameworks pesados).
+- **IA en la nube:** APIs REST de Gemini, Groq, Claude y ChatGPT con `httpx` asíncrono (sin SDKs por proveedor).
+- **Chat y espectadores de YouTube:** `pytchat` y el endpoint público de YouTube que refresca el contador en vivo (sin API key).
+- **Audio:** `sounddevice` + `numpy` (energía RMS) y `SpeechRecognition` (servicio web gratuito de Google Speech).
+- **Base de datos:** SQLite asíncrono con `aiosqlite` en modo WAL.
+- **Frontend:** HTML5, CSS3 y JavaScript sin frameworks.
 
 ---
 
@@ -47,122 +82,100 @@ Asistente conversacional inteligente y ultraligero para micro-streamers en **You
 
 | Ruta | Método / Protocolo | Descripción |
 | :--- | :--- | :--- |
-| `/api/health` | `GET` | Estado del sistema, gestor de estado y clientes conectados |
-| `/api/config` | `GET` / `PUT` | Consulta y actualización de configuración del usuario en SQLite |
-| `/api/config/audio-devices` | `GET` | Enumeración de micrófonos y dispositivos de audio del sistema |
-| `/api/config/fuel-meter` | `GET` | Estimación de horas de transmisión restantes (Medidor de Combustible) |
-| `/api/stream/chat/connect` | `POST` | Conectar al chat en vivo mediante URL o ID de YouTube |
-| `/api/stream/chat/disconnect` | `POST` | Desconectar el servicio de chat |
-| `/api/stream/chat/status` | `GET` | Estado del chat y mensajes en la ventana deslizante |
-| `/api/stream/audio/start` | `POST` | Iniciar captura de audio y VAD para el micrófono seleccionado |
-| `/api/stream/audio/stop` | `POST` | Detener captura de audio |
-| `/api/stream/audio/status` | `GET` | Estado del micrófono, RMS actual y actividad de voz |
-| `/api/stream/session/start` | `POST` | Iniciar sesión oficial de streaming (activa persistencia SQLite y gatillo) |
-| `/api/stream/session/stop` | `POST` | Finalizar sesión activa de streaming |
-| `/api/stream/session/trigger-now`| `POST` | Forzar generación inmediata de sugerencia a demanda (botón de pánico) |
-| `/api/stream/session/analyze` | `POST` | Generar informe analítico post-stream (JSON y Markdown ejecutivo) |
-| `/api/stream/widget/test` | `POST` | Emitir sugerencia de prueba hacia OBS para calibración |
-| `/config` | `GET` | Panel de control web interactivo (Dashboard) |
-| `/widget` | `GET` | Widget optimizado para OBS Studio Browser Source |
-| `/` | `GET` | Redirección automática hacia el dashboard (`/config`) |
-| `/ws/widget` | `WebSocket` | Canal exclusivo para OBS Studio Browser Source |
-| `/ws/dashboard` | `WebSocket` | Canal de telemetría y chat para el panel de control |
-
----
-
-## 🧪 Pruebas Automatizadas
-
-El proyecto incluye una suite completa de pruebas unitarias, de integración, de interfaz y de resiliencia ante usuarios no técnicos:
-```powershell
-# Ejecutar todas las pruebas con pytest
-.\.venv\Scripts\pytest -v tests
-```
-- **60 pruebas automatizadas (100% aprobadas):**
-  - `tests/test_seed_bank.py`: Catálogo offline (Banco Semilla Frío) con 50+ disparadores estructurados y selectores por audiencia.
-  - `tests/test_circuit_breaker.py`: Ciclo de vida del Circuit Breaker (CLOSED, OPEN, HALF_OPEN) y operaciones del búfer dinámico.
-  - `tests/test_resilience_safeguard_pipeline.py`: Flujo de integración de la salvaguarda en 5 capas ante cuota 429, caídas de red y arranque en frío ($t=0$).
-  - `tests/test_demo_endpoints.py`: Endpoints de simulación interactiva para grabación de video (chat y pulso de voz).
-  - `tests/test_e2e_user_journey.py`: Simulación integral de la experiencia del streamer (configuración, medidor de combustible, directo, chat, sugerencia, detención y reporte analítico post-stream).
-  - `tests/test_frontend_ui.py`: Entrega de páginas HTML5 (`/config`, `/widget`, `/`), validación estricta de CSS para OBS (fondo transparente y alto contraste) y scripts de WebSockets.
-  - `tests/test_audio_service.py`: Detección de energía RMS, buffer circular de audio, arranque/parada y enumeración de dispositivos físicos.
-  - `tests/test_llm_service.py`: Generación adaptativa según audiencia (ancla narrativa vs rompehielos), fallback de contingencia sin API Key y cálculo de similitud semántica.
-  - `tests/test_trigger_and_validation.py`: Bucle del Gatillo Dual y ciclo completo de validación acústica de 30 segundos con persistencia en SQLite.
-  - `tests/test_post_stream.py`: Generación de informe post-stream ejecutivo (Markdown y métricas clave) para sesiones con y sin actividad.
-  - `tests/test_config_api.py`: Endpoints REST para configuración del usuario, medidor de combustible, disparo manual y análisis post-stream.
-  - `tests/test_youtube_parser.py`: Parser tolerante para URLs estándar, cortas, `/live/`, parámetros accidentales y mensajes claros ante links de canales.
-  - `tests/test_websockets.py`: Aislamiento estricto de canales (/ws/widget vs /ws/dashboard) y poda de conexiones caídas.
-  - `tests/test_websockets_e2e.py`: Conexión e intercambio de estado en endpoints WebSocket reales de FastAPI.
-  - `tests/test_chat_service.py`: Ingesta de chat en bucle no bloqueante, ventana deslizante y persistencia condicional a sesión activa.
-  - `tests/test_stream_api.py`: Ciclo de vida de sesión, endpoints de chat y emisión de sugerencias de prueba para OBS.
-  - `tests/test_config.py`: Validación de configuración, sanitización de espacios en API keys y normalización de idiomas.
-  - `tests/test_database.py`: Creación idempotente de tablas SQLite, modo WAL y operaciones CRUD completas.
-  - `tests/test_state_manager.py`: Ciclo de vida de sesión, ventana deslizante, lógica del Gatillo Dual y Smart Backoff.
-  - `tests/test_integration_flow.py`: Verificación del endpoint de salud y ciclo de vida de FastAPI.
-  - `tests/test_user_resilience.py`: Soporte para emojis, caracteres especiales en chat y tolerancia a fallos en campos extra.
-
----
-
-## 🎬 Datos de Prueba y Herramientas para Grabación de Video
-
-Para facilitar grabaciones de demostración, pruebas offline o creación de videos explicativos del producto sin necesidad de tener un directo de YouTube activo ni un micrófono conectado:
-
-1. **Poblar la base de datos con datos de prueba realistas:**
-   ```powershell
-   .\.venv\Scripts\python scripts/seed_demo_data.py
-   ```
-   *Crea una sesión histórica completa con 14 mensajes reales de chat, métricas y 4 sugerencias previas analizadas.*
-
-2. **Simulador Interactivo por Terminal (opcional):**
-   ```powershell
-   .\.venv\Scripts\python scripts/simulate_live_stream.py
-   ```
-   *Permite emitir mensajes de chat aleatorios, simular actividad de voz en el VU-meter o lanzar sugerencias animadas al widget de OBS mientras grabas.*
-
-3. **Controles de Demostración en el Dashboard (`/config`):**
-   En la parte inferior del panel se encuentra la tarjeta **"Herramientas de Demostración en Vivo"**:
-   - **Simular Mensaje de Chat:** Inyecta mensajes al visor en tiempo real.
-   - **Simular Pulso de Voz:** Activa el VU-meter y el indicador de habla.
-   - **Enviar Sugerencia a OBS:** Lanza un pop-up con sonido durante 15s en OBS.
-   - **Auto-Simulación Dinámica:** Alterna un bucle continuo de actividad para que las interfaces se vean vivas mientras hablas a cámara.
-   - **Analizar Sesión Post-Stream:** Genera instantáneamente el reporte ejecutivo con métricas visuales y Markdown descargable.
-
----
-
-## 🎥 Configuración en OBS Studio
-
-1. En **OBS Studio**, añade una nueva fuente: **Navegador (Browser Source)**.
-2. Configura los siguientes parámetros:
-   - **URL:** `http://localhost:8000/widget`
-   - **Ancho (Width):** `800`
-   - **Alto (Height):** `300`
-   - **CSS personalizado:** *(dejar vacío, el widget ya gestiona la transparencia absoluta)*.
-   - **Controlar audio vía OBS:** *(opcional si deseas nivelar el chime sutil desde el mezclador de OBS)*.
-3. Presiona el botón **"Copiar Enlace OBS"** o **"Probar"** en el panel de control (`http://localhost:8000/config`) para verificar la animación.
+| `/api/health` | `GET` | Estado del sistema, sesión, espectadores y cola de IA |
+| `/api/config` | `GET` / `PUT` | Configuración del usuario (nunca devuelve claves) |
+| `/api/config/providers` | `GET` | Proveedores de IA en orden, con estado y pausas (sin claves) |
+| `/api/config/providers/order` | `PUT` | Guarda el orden completo de la cola (los 4, sin repetir) |
+| `/api/config/providers/{id}` | `PATCH` | Cambia clave, modelo o interruptor de un proveedor |
+| `/api/config/providers/{id}/test` | `POST` | Comprueba clave y modelo sin gastar cuota |
+| `/api/config/audio-devices` | `GET` | Micrófonos disponibles (y aviso si falta PortAudio) |
+| `/api/config/fuel-meter` | `GET` | Ritmo de uso de la IA, proveedor activo y proveedores en pausa |
+| `/api/stream/chat/connect` | `POST` | Conectar al chat y al contador de espectadores (URL o ID) |
+| `/api/stream/chat/disconnect` | `POST` | Desconectar chat y contador |
+| `/api/stream/chat/status` | `GET` | Estado del chat, mensajes recientes y espectadores |
+| `/api/stream/audio/start` · `/stop` · `/status` | `POST` / `GET` | Control y estado del micrófono |
+| `/api/stream/session/start` · `/stop` | `POST` | Iniciar / finalizar la sesión de directo |
+| `/api/stream/session/trigger-now` | `POST` | Forzar una sugerencia ahora |
+| `/api/stream/session/analyze` | `POST` | Informe post-stream (JSON y Markdown) |
+| `/api/stream/widget/test` | `POST` | Sugerencia de prueba para calibrar OBS |
+| `/config` · `/widget` · `/` | `GET` | Panel, widget de OBS y redirección al panel |
+| `/ws/widget` · `/ws/dashboard` | `WebSocket` | Canal de OBS y canal del panel |
 
 ---
 
 ## 🚀 Inicio Rápido
 
-1. **Crear entorno virtual e instalar dependencias:**
+### Windows
+```powershell
+python -m venv .venv
+.\.venv\Scripts\pip install -r requirements.txt
+.\.venv\Scripts\python run.py
+```
+En Windows no hace falta nada más: `sounddevice` incluye PortAudio y `SpeechRecognition` incluye FLAC.
+
+### Linux
+```bash
+sudo apt install libportaudio2 flac   # micrófono y conversión de audio para la transcripción
+python3 -m venv .venv
+.venv/bin/pip install -r requirements.txt
+.venv/bin/python run.py
+```
+Sin PortAudio la app arranca igual, pero sin micrófono, y el panel indica qué instalar.
+
+Después abre:
+- Panel de control: `http://localhost:8000/config` (pega ahí tus claves de IA y ordénalas).
+- Widget para OBS: `http://localhost:8000/widget`
+
+Las claves también se pueden poner en un `.env` (ver `.env.example`); solo rellenan proveedores que aún no tengan clave guardada. Las rutas relativas (por ejemplo, la base de datos) se resuelven desde la carpeta del proyecto, sin importar desde dónde se arranque.
+
+---
+
+## 🎥 Configuración en OBS Studio
+
+1. En **OBS Studio**, añade una fuente **Navegador (Browser Source)**.
+2. Parámetros:
+   - **URL:** `http://localhost:8000/widget`
+   - **Ancho:** `800` · **Alto:** `300`
+   - **CSS personalizado:** vacío (el widget ya es transparente).
+3. En el panel, usa **Calibración del Widget en OBS → Probar** o **Copiar Enlace OBS** para comprobarlo.
+
+---
+
+## 🧪 Pruebas Automatizadas
+
+```powershell
+.\.venv\Scripts\pytest -v tests        # Windows
+.venv/bin/pytest -v tests              # Linux
+```
+
+**109 pruebas.** Ninguna usa claves reales ni red: `tests/conftest.py` vacía las claves y `tests/llm_fakes.py` simula las respuestas HTTP de los 4 proveedores. Entre otras cubren:
+- `tests/test_llm_router.py`: orden de la cola, salto al siguiente y pausas por tráfico, cuota de 5 h, semanal, diaria, sin saldo, clave inválida, respuesta malformada y sin conexión en cada proveedor; claves fuera de logs.
+- `tests/test_provider_api.py`: la API nunca devuelve claves, validación del orden, orden y pausas que sobreviven a un reinicio, guardados simultáneos, migración de la clave de Gemini de la versión anterior.
+- `tests/test_trigger_fallback_and_viewers.py`: respaldo local inmediato si la IA tarda, origen de cada sugerencia, todos los proveedores caídos, informe con la misma cola y lectura de espectadores (en vivo, oculto, terminado, error, cambio de video).
+- El resto: banco semilla, salvaguarda en capas, audio (también sin PortAudio), gatillo y validación, WebSockets, chat de YouTube, base de datos, panel y flujo completo del streamer.
+
+---
+
+## 🎬 Datos de Prueba y Herramientas para Grabación de Video
+
+1. **Poblar la base de datos con datos de prueba:**
    ```powershell
-   python -m venv .venv
-   .\.venv\Scripts\pip install -r requirements.txt
+   .\.venv\Scripts\python scripts/seed_demo_data.py
    ```
-2. **Ejecutar el servidor:**
+2. **Simulador por terminal (opcional):**
    ```powershell
-   .\.venv\Scripts\python run.py
+   .\.venv\Scripts\python scripts/simulate_live_stream.py
    ```
-3. **Acceder a las interfaces:**
-   - Panel de control: `http://localhost:8000/config`
-   - Widget para OBS: `http://localhost:8000/widget`
+3. **Tarjeta «Herramientas de Demostración en Vivo» del panel:** simula mensajes de chat, pulsos de voz y sugerencias en OBS, o un bucle continuo de actividad para grabar.
 
 ---
 
 ## 📋 Plan de Desarrollo
 
-- [x] **Fase 0:** Definición Arquitectónica, Refinamiento (`/grill-me`) y Setup de Plugins.
-- [x] **Sprint 1:** Modelos SQLite (`aiosqlite`), Gestor de Estado (`AppStateManager`), Configuración y Base Backend con Suite de Tests.
-- [x] **Sprint 2:** WebSockets Hub Segmentado, Ingesta de YouTube (`pytchat`), Parser de URLs y Control de Sesión.
-- [x] **Sprint 3:** Audio Service (VAD RMS), Gatillo Dual, Gemini LLM (Flash + Similitud Semántica), Ventana de Validación 30s y Análisis Post-Stream.
-- [x] **Sprint 4:** Frontend Dashboard (`/config`), VU-Meter, Widget OBS (`/widget`), Medidor de Combustible y Suite de Pruebas E2E.
-- [x] **Demo & Video Assets:** Semillas de datos realistas, simulador en vivo y herramientas interactivas para grabación de pantalla.
+- [x] **Sprint 1:** SQLite (`aiosqlite`), gestor de estado, configuración y suite base de pruebas.
+- [x] **Sprint 2:** WebSockets segmentados, chat de YouTube (`pytchat`), parser de URLs y control de sesión.
+- [x] **Sprint 3:** Audio (VAD RMS), gatillo dual, ventana de validación de 30 s e informe post-stream.
+- [x] **Sprint 4:** Panel `/config`, VU-meter, widget de OBS, medidor de combustible y pruebas E2E.
+- [x] **Demo:** datos de prueba, simulador y herramientas para grabar.
+- [x] **Sprint 5:** cola de IA ordenable (Gemini, Groq, Claude, ChatGPT) con pausas por proveedor, espectadores reales de YouTube e instalación limpia en Windows y Linux.
+- [ ] **Siguiente:** aviso por voz al oído (TTS) e instalador para Windows.

@@ -1,0 +1,150 @@
+"""Lectura periódica de espectadores en vivo de YouTube sin API key ni cuota de Google.
+
+Fuente: el mismo endpoint interno que usa la página de YouTube para refrescar el contador
+«X usuarios viéndolo ahora» (`youtubei/v1/updated_metadata`). Casos contemplados:
+- En directo con contador visible  -> número real.
+- En directo con contador oculto   -> sin número (se avisa en el panel).
+- Directo terminado / aún no empieza -> sin número (el total de visualizaciones NO se usa).
+- Error de red o formato inesperado -> se conserva el último valor del mismo video y se avisa.
+"""
+
+import asyncio
+from typing import Any, Awaitable, Callable, Dict, Optional, Tuple
+
+import httpx
+
+from app.core.logging_config import logger
+from app.core.state import AppStateManager
+
+YOUTUBE_METADATA_URL = "https://www.youtube.com/youtubei/v1/updated_metadata?prettyPrint=false"
+YOUTUBE_CLIENT = {"clientName": "WEB", "clientVersion": "2.20250101.00.00", "hl": "es", "gl": "US"}
+USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/130.0 Safari/537.36"
+)
+
+Fetcher = Callable[[str], Awaitable[Dict[str, Any]]]
+
+
+def parse_viewer_payload(data: Dict[str, Any]) -> Tuple[Optional[int], str, str]:
+    """(espectadores | None, estado, mensaje) a partir de la respuesta de YouTube."""
+    actions = data.get("actions") if isinstance(data, dict) else None
+    renderer = None
+    for action in actions or []:
+        if not isinstance(action, dict):
+            continue
+        viewership = action.get("updateViewershipAction")
+        if isinstance(viewership, dict):
+            renderer = ((viewership.get("viewCount") or {}).get("videoViewCountRenderer")) or {}
+            break
+    if renderer is None:
+        return None, "no_disponible", "YouTube no devolvió el contador (video privado, borrado o ID incorrecto)."
+
+    if renderer.get("isLive") is not True:
+        return None, "terminado", "El video no está en directo (terminó o todavía no empieza)."
+
+    raw = str(renderer.get("originalViewCount") or "").strip()
+    if raw.isdigit():
+        return int(raw), "ok", ""
+    return None, "oculto", "El canal oculta el número de espectadores. Se usa el modo solo."
+
+
+async def _default_fetch(video_id: str) -> Dict[str, Any]:
+    async with httpx.AsyncClient(timeout=10.0, headers={"User-Agent": USER_AGENT}) as client:
+        response = await client.post(
+            YOUTUBE_METADATA_URL,
+            json={"context": {"client": YOUTUBE_CLIENT}, "videoId": video_id},
+        )
+        response.raise_for_status()
+        data = response.json()
+        return data if isinstance(data, dict) else {}
+
+
+class ViewerCountService:
+    """Consulta los espectadores del directo conectado cada `interval_seconds`."""
+
+    def __init__(
+        self,
+        state_manager: AppStateManager,
+        ws_manager: Optional[Any] = None,
+        interval_seconds: float = 60.0,
+        fetcher: Optional[Fetcher] = None,
+    ):
+        self.state = state_manager
+        self._ws_manager = ws_manager
+        self.interval_seconds = interval_seconds
+        self._fetch = fetcher or _default_fetch
+        self.video_id: Optional[str] = None
+        self._task: Optional[asyncio.Task] = None
+
+    @property
+    def ws_manager(self):
+        if self._ws_manager is None:
+            from app.api.websockets import ws_manager
+            self._ws_manager = ws_manager
+        return self._ws_manager
+
+    @property
+    def is_running(self) -> bool:
+        return self._task is not None and not self._task.done()
+
+    async def start(self, video_id: str) -> None:
+        """Empieza a leer espectadores de este video (si era otro, se olvida el valor anterior)."""
+        if self.is_running and self.video_id == video_id:
+            return
+        await self.stop(reset=False)
+        if video_id != self.state.viewers_video_id:
+            self.state.reset_viewers()
+        self.video_id = video_id
+        self.state.set_viewers(video_id, None, "esperando", "Leyendo espectadores de YouTube...")
+        self._task = asyncio.create_task(self._loop(video_id))
+
+    async def stop(self, reset: bool = True) -> None:
+        if self._task and not self._task.done():
+            self._task.cancel()
+            try:
+                await self._task
+            except asyncio.CancelledError:
+                pass
+        self._task = None
+        self.video_id = None
+        if reset:
+            self.state.reset_viewers()
+            await self._broadcast()
+
+    async def poll_once(self, video_id: str) -> Dict[str, Any]:
+        """Una lectura. Nunca lanza: los fallos quedan reflejados en el estado."""
+        try:
+            data = await self._fetch(video_id)
+            count, status, message = parse_viewer_payload(data)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            count, status = None, "error"
+            message = f"No se pudo leer el contador de YouTube ({exc.__class__.__name__}). Se mantiene el último valor."
+        # Si mientras tanto cambió el video, esta lectura ya no aplica
+        if self.video_id not in (None, video_id):
+            return self.state.get_viewers_summary()
+        self.state.set_viewers(video_id, count, status, message)
+        summary = self.state.get_viewers_summary()
+        await self._broadcast(summary)
+        return summary
+
+    async def _loop(self, video_id: str) -> None:
+        try:
+            while True:
+                await self.poll_once(video_id)
+                await asyncio.sleep(self.interval_seconds)
+        except asyncio.CancelledError:
+            pass
+        except Exception as exc:
+            logger.error(f"Lectura de espectadores detenida por un error inesperado: {exc}")
+
+    async def _broadcast(self, summary: Optional[Dict[str, Any]] = None) -> None:
+        try:
+            await self.ws_manager.broadcast_to_dashboards({
+                "event": "espectadores",
+                "viewers": summary or self.state.get_viewers_summary(),
+            })
+        except Exception as ws_err:
+            logger.debug(f"No se pudo emitir el contador de espectadores: {ws_err}")

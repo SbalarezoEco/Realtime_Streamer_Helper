@@ -5,15 +5,37 @@ import asyncio
 from typing import Optional, List, Dict, Any
 from collections import deque
 import numpy as np
-import sounddevice as sd
 
 from app.core.logging_config import logger
 from app.core.state import AppStateManager
+
+# sounddevice necesita la librería nativa PortAudio. En Windows viene incluida en el paquete;
+# en Linux hay que instalarla (sudo apt install libportaudio2). Si falta, la app arranca igual
+# y el panel explica qué instalar en vez de cerrarse.
+try:
+    import sounddevice as sd
+    AUDIO_IMPORT_ERROR: Optional[str] = None
+except (OSError, ImportError) as _audio_exc:
+    sd = None
+    AUDIO_IMPORT_ERROR = str(_audio_exc)
+
+PORTAUDIO_HELP = (
+    "No se encontró PortAudio, necesario para leer el micrófono. "
+    "En Linux instálalo con: sudo apt install libportaudio2. "
+    "En Windows reinstala las dependencias con: pip install -r requirements.txt"
+)
+
+
+def is_audio_backend_available() -> bool:
+    return sd is not None
 
 
 def get_input_devices() -> List[Dict[str, Any]]:
     """Enumera todos los dispositivos de entrada de audio (micrófonos físicos y virtuales)."""
     devices_list: List[Dict[str, Any]] = []
+    if sd is None:
+        logger.warning(f"{PORTAUDIO_HELP} (detalle: {AUDIO_IMPORT_ERROR})")
+        return devices_list
     try:
         devices = sd.query_devices()
         default_input = sd.default.device[0]
@@ -51,7 +73,7 @@ class AudioService:
         self.noise_threshold: float = 0.015
         self.device_id: Optional[int] = None
 
-        self._stream: Optional[sd.InputStream] = None
+        self._stream: Optional[Any] = None
         self._running: bool = False
         self._last_ws_emit_time: float = 0.0
 
@@ -73,7 +95,7 @@ class AudioService:
     def is_running(self) -> bool:
         return self._running and self._stream is not None and self._stream.active
 
-    def _audio_callback(self, indata: np.ndarray, frames: int, time_info: Any, status: sd.CallbackFlags) -> None:
+    def _audio_callback(self, indata: np.ndarray, frames: int, time_info: Any, status: Any) -> None:
         """Callback ejecutado en el hilo de audio de PortAudio por cada bloque capturado."""
         if status:
             logger.debug(f"Estado de audio: {status}")
@@ -142,6 +164,17 @@ class AudioService:
             self._loop = asyncio.get_running_loop()
         except RuntimeError:
             self._loop = None
+
+        if sd is None:
+            self._running = False
+            self.state.is_mic_active = False
+            logger.error(f"{PORTAUDIO_HELP} (detalle: {AUDIO_IMPORT_ERROR})")
+            return {
+                "success": False,
+                "message": PORTAUDIO_HELP,
+                "device_id": self.device_id,
+                "threshold": self.noise_threshold
+            }
 
         try:
             if self.is_running:

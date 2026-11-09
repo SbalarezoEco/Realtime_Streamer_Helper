@@ -1,11 +1,9 @@
-"""Post-stream session analysis service generating executive insights with Gemini."""
+"""Post-stream session analysis service generating executive insights with the AI provider queue."""
 
 import json
-import asyncio
 from typing import Dict, Any
-from google import genai
-from google.genai import types
 
+from app.core.llm_catalog import PROVIDERS
 from app.core.logging_config import logger
 from app.services.llm_service import LLMService
 from app.db.crud import (
@@ -23,7 +21,7 @@ class PostStreamService:
         self.llm_service = llm_service
 
     async def generate_analysis(self, session_id: str, db_path: str | None = None) -> Dict[str, Any]:
-        """Extrae la información histórica de la sesión en SQLite y solicita un análisis a Gemini."""
+        """Extrae la información histórica de la sesión en SQLite y pide el análisis a la cola de IA."""
         # 1. Extraer datos agregados de SQLite
         metrics = await get_session_metrics(session_id, db_path)
         suggestions = await get_session_suggestions(session_id, db_path)
@@ -59,10 +57,11 @@ class PostStreamService:
                 "espectadores": sug.espectadores,
                 "estado": val.estado if val else "Pendiente",
                 "score_similitud": val.score_similitud if val else 0.0,
-                "lo_que_dijo_el_streamer": val.texto_transcrito if val else ""
+                "lo_que_dijo_el_streamer": val.texto_transcrito if val else "",
+                "origen": PROVIDERS[sug.proveedor].nombre if sug.proveedor in PROVIDERS else (sug.fuente or "local")
             })
 
-        # 3. Preparar el prompt analítico para Gemini
+        # 3. Preparar el prompt analítico
         prompt_datos = {
             "session_id": session_id,
             "metricas": metrics,
@@ -87,31 +86,31 @@ class PostStreamService:
             "Responde ÚNICAMENTE con el objeto JSON válido."
         )
 
-        # 4. Llamada al LLM o fallback estructurado
-        if self.llm_service._client:
+        # 4. Llamada a la cola de IA (mismo orden y pausas que las sugerencias) o fallback local
+        if self.llm_service.has_available_provider():
             try:
-                response = await asyncio.to_thread(
-                    self.llm_service._client.models.generate_content,
-                    model="gemini-2.5-flash",
-                    contents=prompt_text,
-                    config=types.GenerateContentConfig(
-                        system_instruction=system_instruction,
-                        response_mime_type="application/json",
-                        temperature=0.4,
-                    )
-                )
-
-                if response and response.text:
-                    parsed_json = json.loads(response.text)
+                result = await self.llm_service.generate_report(system_instruction, prompt_text)
+                if result.ok and result.data:
+                    parsed_json = dict(result.data)
                     parsed_json["session_id"] = session_id
                     parsed_json["metricas_clave"] = {
                         "total_chat_mensajes": total_chat_messages,
                         **metrics
                     }
+                    parsed_json["generado_por"] = {
+                        "proveedor": result.provider,
+                        "nombre": PROVIDERS[result.provider].nombre,
+                        "modelo": result.model,
+                    }
+                    if not isinstance(parsed_json.get("markdown_completo"), str) or not parsed_json["markdown_completo"].strip():
+                        parsed_json["markdown_completo"] = (
+                            f"# 📊 Reporte Post-Stream: {session_id}\n\n"
+                            f"{parsed_json.get('resumen_ejecutivo', '')}"
+                        )
                     return parsed_json
-
+                logger.warning(f"Informe post-stream sin IA ({result.error}). Se genera el informe local.")
             except Exception as exc:
-                logger.error(f"Error al generar reporte post-stream con Gemini: {exc}")
+                logger.error(f"Error al generar reporte post-stream con IA: {exc}")
 
         # Fallback analítico local garantizado
         tasa = metrics["tasa_aceptacion_pct"]
@@ -135,6 +134,7 @@ class PostStreamService:
 
         return {
             "session_id": session_id,
+            "generado_por": None,
             "resumen_ejecutivo": resumen,
             "metricas_clave": {
                 "total_chat_mensajes": total_chat_messages,

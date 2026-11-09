@@ -2,11 +2,13 @@
 
 from typing import Optional, List, Dict, Any
 from app.db.database import get_db_connection
+from app.core.llm_catalog import PROVIDERS, validate_full_order
 from app.db.models import (
     UserConfigModel,
     ChatMessageModel,
     SuggestionModel,
     ValidationModel,
+    ProviderConfigModel,
 )
 from app.core.logging_config import logger
 
@@ -23,7 +25,7 @@ async def get_user_config(db_path: str | None = None) -> UserConfigModel:
             SELECT id, api_key, tiempo_inactividad_chat, tiempo_inactividad_voz,
                    modelo_llm, modo_audio, audio_device_id, umbral_ruido,
                    cooldown_segundos, idioma, auto_finalizar_stream,
-                   sonido_notificacion, updated_at
+                   sonido_notificacion, categoria_stream, updated_at
             FROM Configuracion_Usuario
             ORDER BY id ASC
             LIMIT 1;
@@ -168,18 +170,23 @@ async def save_suggestion(
     espectadores: int = 0,
     tokens_usados: int = 0,
     tipo_sugerencia: str = "ancla_narrativa",
-    db_path: str | None = None
+    db_path: str | None = None,
+    fuente: str = "",
+    proveedor: str = "",
+    modelo: str = ""
 ) -> int:
-    """Registra una sugerencia emitida por el LLM hacia OBS."""
+    """Registra una sugerencia emitida hacia OBS junto con su origen (IA, caché o semilla)."""
     sql = """
     INSERT INTO Registro_Sugerencias_LLM (
-        sesion_id, espectadores, texto_sugerencia, tokens_usados, tipo_sugerencia
-    ) VALUES (?, ?, ?, ?, ?);
+        sesion_id, espectadores, texto_sugerencia, tokens_usados, tipo_sugerencia,
+        fuente, proveedor, modelo
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?);
     """
     async with get_db_connection(db_path) as db:
         cursor = await db.execute(
             sql,
-            (sesion_id, espectadores, texto_sugerencia, tokens_usados, tipo_sugerencia)
+            (sesion_id, espectadores, texto_sugerencia, tokens_usados, tipo_sugerencia,
+             fuente or "", proveedor or "", modelo or "")
         )
         await db.commit()
         return cursor.lastrowid or 0
@@ -191,7 +198,8 @@ async def get_session_suggestions(
 ) -> List[SuggestionModel]:
     """Obtiene todas las sugerencias generadas en una sesión."""
     sql = """
-    SELECT id, sesion_id, timestamp, espectadores, texto_sugerencia, tokens_usados, tipo_sugerencia
+    SELECT id, sesion_id, timestamp, espectadores, texto_sugerencia, tokens_usados, tipo_sugerencia,
+           fuente, proveedor, modelo
     FROM Registro_Sugerencias_LLM
     WHERE sesion_id = ?
     ORDER BY timestamp ASC;
@@ -207,7 +215,10 @@ async def get_session_suggestions(
                     espectadores=row["espectadores"],
                     texto_sugerencia=row["texto_sugerencia"],
                     tokens_usados=row["tokens_usados"],
-                    tipo_sugerencia=row["tipo_sugerencia"]
+                    tipo_sugerencia=row["tipo_sugerencia"],
+                    fuente=row["fuente"] or "",
+                    proveedor=row["proveedor"] or "",
+                    modelo=row["modelo"] or ""
                 )
                 for row in rows
             ]
@@ -415,3 +426,99 @@ async def record_cached_suggestion_used(
         await db.execute(sql, (texto,))
         await db.commit()
 
+
+
+# ==============================================================================
+# Operaciones para Proveedores_IA (cola de respaldo de IA)
+# ==============================================================================
+
+def _row_to_provider(row) -> ProviderConfigModel:
+    return ProviderConfigModel(
+        proveedor=row["proveedor"],
+        posicion=row["posicion"],
+        habilitado=bool(row["habilitado"]),
+        api_key=row["api_key"] or "",
+        modelo=row["modelo"] or "",
+        pausa_hasta=float(row["pausa_hasta"] or 0.0),
+        pausa_tipo=row["pausa_tipo"] or "",
+        pausa_detalle=row["pausa_detalle"] or "",
+    )
+
+
+async def get_provider_configs(db_path: str | None = None) -> List[ProviderConfigModel]:
+    """Lista los proveedores conocidos en el orden de la cola."""
+    async with get_db_connection(db_path) as db:
+        async with db.execute(
+            """
+            SELECT proveedor, posicion, habilitado, api_key, modelo,
+                   pausa_hasta, pausa_tipo, pausa_detalle
+            FROM Proveedores_IA
+            ORDER BY posicion ASC, proveedor ASC;
+            """
+        ) as cursor:
+            rows = await cursor.fetchall()
+    return [_row_to_provider(row) for row in rows if row["proveedor"] in PROVIDERS]
+
+
+async def save_provider_order(order: List[str], db_path: str | None = None) -> List[ProviderConfigModel]:
+    """Guarda el orden completo de la cola en una sola transacción (todo o nada)."""
+    validated = validate_full_order(order)
+    async with get_db_connection(db_path) as db:
+        await db.execute("BEGIN IMMEDIATE;")
+        try:
+            for position, provider_id in enumerate(validated):
+                await db.execute(
+                    "UPDATE Proveedores_IA SET posicion = ?, updated_at = CURRENT_TIMESTAMP WHERE proveedor = ?;",
+                    (position, provider_id),
+                )
+            await db.commit()
+        except Exception:
+            await db.rollback()
+            raise
+    return await get_provider_configs(db_path)
+
+
+async def update_provider_config(
+    provider_id: str,
+    updates: Dict[str, Any],
+    db_path: str | None = None
+) -> List[ProviderConfigModel]:
+    """Actualiza clave, modelo o interruptor de un proveedor.
+
+    Cambiar la clave o el modelo borra la pausa guardada: la causa del fallo pudo haber sido esa.
+    """
+    allowed = {"habilitado", "api_key", "modelo"}
+    filtered = {k: v for k, v in updates.items() if k in allowed}
+    if not filtered:
+        return await get_provider_configs(db_path)
+    if "habilitado" in filtered:
+        filtered["habilitado"] = 1 if filtered["habilitado"] else 0
+
+    set_clauses = [f"{field} = ?" for field in filtered]
+    if "api_key" in filtered or "modelo" in filtered:
+        set_clauses += ["pausa_hasta = 0", "pausa_tipo = ''", "pausa_detalle = ''"]
+    set_clauses.append("updated_at = CURRENT_TIMESTAMP")
+
+    async with get_db_connection(db_path) as db:
+        await db.execute(
+            f"UPDATE Proveedores_IA SET {', '.join(set_clauses)} WHERE proveedor = ?;",
+            (*filtered.values(), provider_id),
+        )
+        await db.commit()
+    return await get_provider_configs(db_path)
+
+
+async def save_provider_pause(
+    provider_id: str,
+    pausa_hasta: float,
+    pausa_tipo: str,
+    pausa_detalle: str,
+    db_path: str | None = None
+) -> None:
+    """Persiste la pausa de un proveedor (hora de reloj en epoch) para respetarla tras reiniciar."""
+    async with get_db_connection(db_path) as db:
+        await db.execute(
+            "UPDATE Proveedores_IA SET pausa_hasta = ?, pausa_tipo = ?, pausa_detalle = ? WHERE proveedor = ?;",
+            (float(pausa_hasta), pausa_tipo or "", (pausa_detalle or "")[:300], provider_id),
+        )
+        await db.commit()

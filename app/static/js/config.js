@@ -22,7 +22,10 @@
     const btnCopyWidgetUrl = document.getElementById('btn-copy-widget-url');
 
     // Fuel Meter
-    const fuelHoursEl = document.getElementById('fuel-hours');
+    const fuelActiveProviderEl = document.getElementById('fuel-active-provider');
+    const lastSuggestionOriginEl = document.getElementById('last-suggestion-origin');
+    const fuelPausedList = document.getElementById('fuel-paused-list');
+    const fuelModeBadge = document.getElementById('fuel-mode-badge');
     const fuelBarFill = document.getElementById('fuel-bar-fill');
     const fuelQuotaDetails = document.getElementById('fuel-quota-details');
 
@@ -32,6 +35,8 @@
     const btnDisconnectChat = document.getElementById('btn-disconnect-chat');
     const chatStatusPill = document.getElementById('chat-status-pill');
     const viewerCountBadge = document.getElementById('viewer-count-badge');
+    const audienceModePill = document.getElementById('audience-mode-pill');
+    const viewerFreshness = document.getElementById('viewer-freshness');
     const chatBox = document.getElementById('chat-window');
 
     // Audio & VU Meter
@@ -56,11 +61,17 @@
     const chimeCheckbox = document.getElementById('chime-checkbox');
     const btnSaveConfig = document.getElementById('btn-save-config');
 
-    // Gemini API
-    const apiKeyInput = document.getElementById('gemini-api-key');
-    const btnToggleKeyVisibility = document.getElementById('btn-toggle-key');
-    const btnSaveApiKey = document.getElementById('btn-save-key');
+    // Proveedores de IA
+    const providerQueue = document.getElementById('provider-queue');
     const keyStatusBadge = document.getElementById('key-status-badge');
+    let providersSnapshot = [];
+    let draggingItem = null;
+    let orderBeforeDrag = null;
+    let savingOrder = false;
+
+    // Espectadores
+    let lastViewers = null;
+    let lastViewersReceivedAt = 0;
 
     // Widget Tester
     const testTextInput = document.getElementById('test-text-input');
@@ -94,6 +105,40 @@
     }
 
     /**
+     * Formatea la hora a la que vuelve un proveedor en pausa
+     */
+    function formatReturnTime(secondsLeft) {
+        const when = new Date(Date.now() + Math.max(0, secondsLeft) * 1000);
+        const hhmm = when.toLocaleTimeString('es', { hour: '2-digit', minute: '2-digit' });
+        if (secondsLeft < 60) return 'vuelve en menos de 1 min';
+        if (secondsLeft < 24 * 3600 && when.getDate() === new Date().getDate()) return `vuelve a las ${hhmm}`;
+        const day = when.toLocaleDateString('es', { weekday: 'short', day: '2-digit', month: '2-digit' });
+        return `vuelve el ${day} a las ${hhmm}`;
+    }
+
+    function pauseHint(pausa) {
+        if (!pausa) return '';
+        if (pausa.tipo === 'clave_invalida') return 'corrige la clave y pulsa «Probar»';
+        if (pausa.tipo === 'modelo_no_disponible') return 'elige otro modelo o pulsa «Probar»';
+        if (pausa.tipo === 'sin_saldo') return 'recarga saldo y pulsa «Probar» (se reintenta cada hora)';
+        return formatReturnTime(pausa.segundos_restantes);
+    }
+
+    function formatAgo(epochSeconds) {
+        if (!epochSeconds) return '';
+        const secs = Math.max(0, Math.round(Date.now() / 1000 - epochSeconds));
+        if (secs < 60) return 'hace unos segundos';
+        if (secs < 3600) return `hace ${Math.round(secs / 60)} min`;
+        return `hace ${Math.round(secs / 3600)} h`;
+    }
+
+    function describeOrigin(origin) {
+        if (!origin || !origin.proveedor) return null;
+        const name = origin.nombre || origin.proveedor_nombre || origin.proveedor;
+        return `${name} · ${origin.modelo || ''}`.trim();
+    }
+
+    /**
      * Actualiza la interfaz del medidor de combustible y salvaguarda
      */
     async function refreshFuelMeter() {
@@ -102,17 +147,45 @@
             if (!res.ok) return;
             const data = await res.json();
 
-            if (fuelHoursEl) {
-                fuelHoursEl.textContent = `~${data.horas_asistencia_diaria_estimadas}h`;
+            if (fuelActiveProviderEl) {
+                if (data.proveedor_activo) {
+                    const active = providersSnapshot.find(p => p.id === data.proveedor_activo);
+                    fuelActiveProviderEl.textContent = `${active ? active.nombre : data.proveedor_activo}`;
+                    fuelActiveProviderEl.title = data.modelo_activo || '';
+                } else {
+                    fuelActiveProviderEl.textContent = 'Respaldo local';
+                    fuelActiveProviderEl.title = 'Caché SQLite y banco semilla';
+                }
+            }
+
+            if (fuelModeBadge) {
+                fuelModeBadge.textContent = data.estado_combustible || 'Cola de respaldo de IA';
+            }
+
+            if (lastSuggestionOriginEl && data.ultima_respuesta) {
+                lastSuggestionOriginEl.textContent = `${describeOrigin(data.ultima_respuesta)} (${formatAgo(data.ultima_respuesta.hora)})`;
             }
 
             if (fuelBarFill) {
-                const pct = Math.min(100, Math.max(10, (data.horas_asistencia_diaria_estimadas / 24) * 100));
+                const total = data.proveedores_configurados || 0;
+                const pct = total ? Math.round((data.proveedores_disponibles / total) * 100) : 0;
                 fuelBarFill.style.width = `${pct}%`;
             }
 
             if (fuelQuotaDetails) {
-                fuelQuotaDetails.textContent = `Intervalo mínimo: ${data.intervalo_minimo_entre_sugerencias_segundos}s | Cuota libre: ${data.limite_diario_solicitudes} peticiones/día`;
+                fuelQuotaDetails.textContent = `Intervalo mínimo: ${data.intervalo_minimo_entre_sugerencias_segundos}s | ` +
+                    `~${data.llamadas_ia_por_hora_estimadas} llamadas a la IA por hora (${data.sugerencias_por_llamada} sugerencias por llamada) | ` +
+                    `${data.proveedores_disponibles} de ${data.proveedores_configurados} proveedores disponibles`;
+            }
+
+            if (fuelPausedList) {
+                fuelPausedList.innerHTML = '';
+                (data.proveedores_en_pausa || []).forEach(p => {
+                    const li = document.createElement('li');
+                    li.textContent = `⏸ ${p.nombre}: ${p.etiqueta} · ${pauseHint(p)}`;
+                    li.title = p.detalle || '';
+                    fuelPausedList.appendChild(li);
+                });
             }
 
             const safeguardText = document.getElementById('safeguard-status-text');
@@ -120,11 +193,7 @@
 
             if (safeguardText && data.modo_salvaguarda) {
                 safeguardText.textContent = data.modo_salvaguarda;
-                if (data.quota_exhausted || data.circuit_breaker_status === 'OPEN') {
-                    safeguardText.style.color = '#F59E0B';
-                } else {
-                    safeguardText.style.color = '#38BDF8';
-                }
+                safeguardText.style.color = data.proveedor_activo ? '#38BDF8' : '#F59E0B';
             }
 
             if (bufferBadge && data.buffer_counts) {
@@ -134,6 +203,415 @@
             console.warn('Error al obtener datos del medidor de combustible:', e);
         }
     }
+
+    // =========================================================================
+    // Cola de proveedores de IA (ordenable arrastrando, con flechas de respaldo)
+    // =========================================================================
+
+    const STATE_LABELS = {
+        listo: ['status-active', 'Listo'],
+        sin_clave: ['status-off', 'Sin clave'],
+        desactivado: ['status-off', 'Desactivado'],
+        en_pausa: ['status-paused', 'En pausa']
+    };
+
+    function el(tag, className, text) {
+        const node = document.createElement(tag);
+        if (className) node.className = className;
+        if (text !== undefined) node.textContent = text;
+        return node;
+    }
+
+    function updateKeyBadge(providers) {
+        if (!keyStatusBadge) return;
+        const ready = providers.filter(p => p.estado === 'listo').length;
+        const withKey = providers.filter(p => p.tiene_clave).length;
+        if (ready > 0) {
+            keyStatusBadge.className = 'status-pill status-active';
+            keyStatusBadge.innerHTML = '<span class="status-dot"></span> ';
+            keyStatusBadge.appendChild(document.createTextNode(`${ready} listo${ready > 1 ? 's' : ''} para responder`));
+        } else if (withKey > 0) {
+            keyStatusBadge.className = 'status-pill status-paused';
+            keyStatusBadge.innerHTML = '<span class="status-dot"></span> Todos en pausa: respaldo local';
+        } else {
+            keyStatusBadge.className = 'status-pill status-inactive';
+            keyStatusBadge.innerHTML = '<span class="status-dot"></span> Sin claves: respaldo local';
+        }
+    }
+
+    async function patchProvider(id, payload, successMessage) {
+        try {
+            const res = await fetch(`/api/config/providers/${encodeURIComponent(id)}`, {
+                method: 'PATCH',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(payload)
+            });
+            const data = await res.json();
+            if (!res.ok) {
+                const detail = Array.isArray(data.detail) ? data.detail.map(d => d.msg).join(' ') : data.detail;
+                showToast(detail || 'No se pudo guardar el cambio', 'error');
+                await loadProviders(true);
+                return false;
+            }
+            renderProviders(data, true);
+            if (successMessage) showToast(successMessage, 'success');
+            refreshFuelMeter();
+            return true;
+        } catch (e) {
+            showToast('Error de red al guardar el proveedor', 'error');
+            return false;
+        }
+    }
+
+    function buildProviderItem(p, index) {
+        const li = el('li', 'provider-item');
+        li.dataset.id = p.id;
+        li.draggable = true;
+        if (!p.habilitado) li.classList.add('is-disabled');
+
+        // Fila principal
+        const row = el('div', 'provider-row');
+        const handle = el('span', 'drag-handle', '⠿');
+        handle.title = 'Arrastra para cambiar el orden';
+        const pos = el('span', 'provider-pos', String(index + 1));
+        const name = el('div', 'provider-name');
+        name.appendChild(el('strong', '', p.nombre));
+        name.appendChild(el('small', '', p.empresa));
+
+        const [pillClass, pillText] = STATE_LABELS[p.estado] || ['status-off', p.estado];
+        const pill = el('span', `status-pill ${pillClass}`);
+        pill.appendChild(el('span', 'status-dot'));
+        pill.appendChild(document.createTextNode(` ${p.estado === 'en_pausa' && p.pausa ? p.pausa.etiqueta : pillText}`));
+
+        const move = el('div', 'provider-move');
+        const up = el('button', 'btn btn-secondary btn-icon', '↑');
+        up.type = 'button';
+        up.title = 'Subir en la cola';
+        up.disabled = index === 0;
+        up.addEventListener('click', () => moveProvider(li, -1));
+        const down = el('button', 'btn btn-secondary btn-icon', '↓');
+        down.type = 'button';
+        down.title = 'Bajar en la cola';
+        down.disabled = index === providersSnapshot.length - 1;
+        down.addEventListener('click', () => moveProvider(li, 1));
+        move.appendChild(up);
+        move.appendChild(down);
+
+        const sw = el('label', 'switch');
+        const toggle = el('input');
+        toggle.type = 'checkbox';
+        toggle.checked = p.habilitado;
+        toggle.addEventListener('change', () => {
+            patchProvider(p.id, { habilitado: toggle.checked },
+                toggle.checked ? `${p.nombre} activado` : `${p.nombre} desactivado`);
+        });
+        sw.appendChild(toggle);
+        sw.appendChild(el('span', '', 'Activo'));
+
+        row.appendChild(handle);
+        row.appendChild(pos);
+        row.appendChild(name);
+        row.appendChild(pill);
+        row.appendChild(move);
+        row.appendChild(sw);
+        li.appendChild(row);
+
+        // Configuración: modelo + clave
+        const config = el('div', 'provider-config');
+        const select = el('select', 'form-control');
+        select.title = 'Modelo';
+        p.modelos.forEach(m => {
+            const opt = el('option', '', m);
+            opt.value = m;
+            opt.selected = m === p.modelo;
+            select.appendChild(opt);
+        });
+        select.addEventListener('change', () => patchProvider(p.id, { modelo: select.value }, `Modelo de ${p.nombre}: ${select.value}`));
+
+        const keyInput = el('input', 'form-control provider-key-input');
+        keyInput.type = 'password';
+        keyInput.autocomplete = 'off';
+        keyInput.spellcheck = false;
+        keyInput.placeholder = p.tiene_clave ? 'Clave guardada (escribe otra para reemplazarla)' : `Pega aquí tu clave de ${p.nombre}`;
+        keyInput.dataset.provider = p.id;
+
+        const eye = el('button', 'btn btn-secondary btn-icon', '👁');
+        eye.type = 'button';
+        eye.title = 'Mostrar u ocultar lo que escribes';
+        eye.addEventListener('click', () => {
+            keyInput.type = keyInput.type === 'password' ? 'text' : 'password';
+            eye.textContent = keyInput.type === 'password' ? '👁' : '🔒';
+        });
+
+        const save = el('button', 'btn btn-primary btn-icon', 'Guardar clave');
+        save.type = 'button';
+        save.addEventListener('click', async () => {
+            const key = keyInput.value.trim();
+            if (!key) {
+                showToast('Pega una clave antes de guardar', 'warning');
+                return;
+            }
+            const okSaved = await patchProvider(p.id, { api_key: key }, `Clave de ${p.nombre} guardada`);
+            if (okSaved) keyInput.value = '';
+        });
+
+        const test = el('button', 'btn btn-secondary btn-icon', 'Probar');
+        test.type = 'button';
+        test.disabled = !p.tiene_clave;
+        test.title = 'Comprueba la clave y el modelo sin gastar cuota';
+        test.addEventListener('click', async () => {
+            test.disabled = true;
+            test.textContent = 'Probando...';
+            try {
+                const res = await fetch(`/api/config/providers/${encodeURIComponent(p.id)}/test`, { method: 'POST' });
+                const data = await res.json();
+                showToast(data.mensaje || (data.ok ? 'Clave correcta' : 'La prueba falló'), data.ok ? 'success' : 'error');
+                if (data.proveedores) renderProviders(data, true);
+                refreshFuelMeter();
+            } catch (e) {
+                showToast('Error de red al probar la clave', 'error');
+            } finally {
+                test.disabled = false;
+                test.textContent = 'Probar';
+            }
+        });
+
+        config.appendChild(select);
+        config.appendChild(keyInput);
+        config.appendChild(eye);
+        config.appendChild(save);
+        config.appendChild(test);
+
+        if (p.tiene_clave) {
+            const remove = el('button', 'btn btn-danger btn-icon', 'Quitar clave');
+            remove.type = 'button';
+            remove.addEventListener('click', () => {
+                if (confirm(`¿Quitar la clave guardada de ${p.nombre}?`)) {
+                    patchProvider(p.id, { borrar_clave: true }, `Clave de ${p.nombre} eliminada`);
+                }
+            });
+            config.appendChild(remove);
+        }
+
+        const link = el('a', '', 'Obtener clave ↗');
+        link.href = p.url_clave;
+        link.target = '_blank';
+        link.rel = 'noopener noreferrer';
+        config.appendChild(link);
+        li.appendChild(config);
+
+        if (p.estado === 'en_pausa' && p.pausa) {
+            const pause = el('div', 'provider-pause',
+                `⏸ ${p.pausa.etiqueta} · ${pauseHint(p.pausa)}. Mientras tanto responde el siguiente de la cola.`);
+            pause.title = p.pausa.detalle || '';
+            li.appendChild(pause);
+        } else if (p.ultimo_exito) {
+            li.appendChild(el('small', 'provider-last-ok', `Última respuesta correcta ${formatAgo(p.ultimo_exito)}`));
+        }
+
+        // Arrastrar y soltar
+        li.addEventListener('dragstart', (ev) => {
+            // No iniciar arrastre desde campos editables
+            if (ev.target !== li) return;
+            draggingItem = li;
+            orderBeforeDrag = currentDomOrder();
+            li.classList.add('dragging');
+            ev.dataTransfer.effectAllowed = 'move';
+            ev.dataTransfer.setData('text/plain', p.id);
+        });
+        li.addEventListener('dragend', () => {
+            li.classList.remove('dragging');
+            const before = orderBeforeDrag;
+            draggingItem = null;
+            orderBeforeDrag = null;
+            const after = currentDomOrder();
+            if (before && before.join() !== after.join()) {
+                saveOrder(after);
+            }
+        });
+        // Evitar que escribir en los campos arrastre la tarjeta
+        [select, keyInput].forEach(input => {
+            input.addEventListener('mousedown', () => { li.draggable = false; });
+            input.addEventListener('blur', () => { li.draggable = true; });
+        });
+        return li;
+    }
+
+    function currentDomOrder() {
+        if (!providerQueue) return [];
+        return Array.from(providerQueue.querySelectorAll('.provider-item')).map(item => item.dataset.id);
+    }
+
+    function itemAfterPointer(y) {
+        const items = Array.from(providerQueue.querySelectorAll('.provider-item:not(.dragging)'));
+        let closest = { offset: Number.NEGATIVE_INFINITY, element: null };
+        items.forEach(item => {
+            const box = item.getBoundingClientRect();
+            const offset = y - box.top - box.height / 2;
+            if (offset < 0 && offset > closest.offset) {
+                closest = { offset, element: item };
+            }
+        });
+        return closest.element;
+    }
+
+    if (providerQueue) {
+        providerQueue.addEventListener('dragover', (ev) => {
+            if (!draggingItem) return;
+            ev.preventDefault();
+            const after = itemAfterPointer(ev.clientY);
+            if (after === null) {
+                providerQueue.appendChild(draggingItem);
+            } else if (after !== draggingItem) {
+                providerQueue.insertBefore(draggingItem, after);
+            }
+            renumberQueue();
+        });
+        providerQueue.addEventListener('drop', (ev) => ev.preventDefault());
+    }
+
+    function renumberQueue() {
+        const items = Array.from(providerQueue.querySelectorAll('.provider-item'));
+        items.forEach((item, idx) => {
+            const pos = item.querySelector('.provider-pos');
+            if (pos) pos.textContent = String(idx + 1);
+            const buttons = item.querySelectorAll('.provider-move button');
+            if (buttons.length === 2) {
+                buttons[0].disabled = idx === 0;
+                buttons[1].disabled = idx === items.length - 1;
+            }
+        });
+    }
+
+    function moveProvider(item, delta) {
+        const before = currentDomOrder();
+        if (delta < 0 && item.previousElementSibling) {
+            providerQueue.insertBefore(item, item.previousElementSibling);
+        } else if (delta > 0 && item.nextElementSibling) {
+            providerQueue.insertBefore(item.nextElementSibling, item);
+        }
+        renumberQueue();
+        const after = currentDomOrder();
+        if (before.join() !== after.join()) saveOrder(after);
+    }
+
+    async function saveOrder(order) {
+        savingOrder = true;
+        try {
+            const res = await fetch('/api/config/providers/order', {
+                method: 'PUT',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ orden: order })
+            });
+            const data = await res.json();
+            if (!res.ok) {
+                showToast(data.detail || 'No se pudo guardar el orden', 'error');
+                await loadProviders(true);
+                return;
+            }
+            renderProviders(data, true);
+            const names = data.proveedores.map(p => p.nombre).join(' → ');
+            showToast(`Orden guardado: ${names}`, 'success');
+            refreshFuelMeter();
+        } catch (e) {
+            showToast('Error de red: el orden no se guardó', 'error');
+            await loadProviders(true);
+        } finally {
+            savingOrder = false;
+        }
+    }
+
+    function renderProviders(data, force = false) {
+        if (!providerQueue || !data || !Array.isArray(data.proveedores)) return;
+        providersSnapshot = data.proveedores;
+        updateKeyBadge(data.proveedores);
+
+        // No redibujar mientras el usuario arrastra o escribe una clave
+        const active = document.activeElement;
+        const typing = active && providerQueue.contains(active) && active.tagName !== 'BUTTON';
+        if (!force && (draggingItem || savingOrder || typing)) return;
+
+        const typed = {};
+        providerQueue.querySelectorAll('.provider-key-input').forEach(input => {
+            if (input.value) typed[input.dataset.provider] = input.value;
+        });
+
+        providerQueue.innerHTML = '';
+        data.proveedores.forEach((p, idx) => {
+            const item = buildProviderItem(p, idx);
+            providerQueue.appendChild(item);
+            const input = item.querySelector('.provider-key-input');
+            if (input && typed[p.id]) input.value = typed[p.id];
+        });
+    }
+
+    async function loadProviders(force = false) {
+        try {
+            const res = await fetch('/api/config/providers');
+            if (!res.ok) return;
+            renderProviders(await res.json(), force);
+        } catch (e) {
+            console.warn('No se pudo cargar la cola de proveedores:', e);
+        }
+    }
+
+    // =========================================================================
+    // Espectadores en vivo y modo de audiencia
+    // =========================================================================
+
+    const VIEWER_STATUS_TEXT = {
+        esperando: 'Leyendo espectadores…',
+        oculto: 'Contador oculto por el canal',
+        terminado: 'El directo no está en vivo',
+        no_disponible: 'Contador no disponible',
+        sin_video: 'Conecta un directo'
+    };
+
+    function updateViewers(v) {
+        if (!v) return;
+        lastViewers = v;
+        lastViewersReceivedAt = Date.now();
+        renderViewers();
+    }
+
+    function renderViewers() {
+        const v = lastViewers;
+        if (!v) return;
+        const extraAge = (Date.now() - lastViewersReceivedAt) / 1000;
+        const age = v.antiguedad_segundos !== null && v.antiguedad_segundos !== undefined
+            ? v.antiguedad_segundos + extraAge : null;
+        const stale = age !== null && age > 300;
+
+        if (viewerCountBadge) {
+            if (v.estado === 'ok' || (v.estado === 'error' && v.actualizado_en)) {
+                viewerCountBadge.textContent = `👥 ${v.espectadores} espectador${v.espectadores === 1 ? '' : 'es'}`;
+            } else {
+                viewerCountBadge.textContent = `👥 ${VIEWER_STATUS_TEXT[v.estado] || 'Sin dato'}`;
+            }
+        }
+
+        if (audienceModePill) {
+            const community = v.modo === 'comunidad';
+            audienceModePill.className = `mode-pill ${community ? 'mode-comunidad' : 'mode-solo'}`;
+            audienceModePill.textContent = community ? 'Modo comunidad' : 'Modo solo';
+        }
+
+        if (viewerFreshness) {
+            let text;
+            if (age !== null) {
+                const ago = age < 60 ? `hace ${Math.round(age)} s` : `hace ${Math.round(age / 60)} min`;
+                text = `Espectadores actualizados ${ago}.`;
+                if (stale) text += ' Dato antiguo: YouTube no responde.';
+            } else {
+                text = 'Chat y espectadores se leen sin clave ni cuota de la API de YouTube.';
+            }
+            if (v.mensaje) text += ` ${v.mensaje}`;
+            viewerFreshness.textContent = text;
+            viewerFreshness.classList.toggle('is-stale', stale || v.estado === 'error');
+        }
+    }
+
+    setInterval(renderViewers, 5000);
 
     /**
      * Carga la lista de dispositivos de audio físicos
@@ -148,8 +626,14 @@
             audioDeviceSelect.innerHTML = '';
             const defOpt = document.createElement('option');
             defOpt.value = '';
-            defOpt.textContent = 'Micrófono predeterminado del sistema';
+            defOpt.textContent = data.audio_disponible === false
+                ? '⚠️ Micrófono no disponible (falta PortAudio)'
+                : 'Micrófono predeterminado del sistema';
             audioDeviceSelect.appendChild(defOpt);
+            if (data.audio_disponible === false && data.mensaje) {
+                audioDeviceSelect.title = data.mensaje;
+                showToast(data.mensaje, 'warning');
+            }
 
             data.devices.forEach(dev => {
                 const opt = document.createElement('option');
@@ -200,16 +684,8 @@
             if (categorySelect && cfg.categoria_stream) categorySelect.value = cfg.categoria_stream;
             if (chimeCheckbox) chimeCheckbox.checked = cfg.sonido_notificacion;
 
-            // Estado de la API Key
-            if (keyStatusBadge) {
-                if (data.has_api_key) {
-                    keyStatusBadge.className = 'status-pill status-active';
-                    keyStatusBadge.innerHTML = '<span class="status-dot"></span> Clave Configurada';
-                } else {
-                    keyStatusBadge.className = 'status-pill status-inactive';
-                    keyStatusBadge.innerHTML = '<span class="status-dot"></span> Modo Contingencia (Sin Key)';
-                }
-            }
+            // Cola de proveedores de IA
+            await loadProviders(true);
 
             // Dispositivos de audio
             await loadAudioDevices(cfg.audio_device_id);
@@ -287,6 +763,7 @@
             if (st.is_chat_connected) {
                 setChatConnectedState(true, data.video_id, st.sliding_window_size);
             }
+            if (st.viewers) updateViewers(st.viewers);
             // Precargar mensajes históricos/demo en el chat si existen
             if (data.recent_messages && data.recent_messages.length > 0 && chatBox) {
                 chatBox.innerHTML = '';
@@ -323,10 +800,20 @@
 
         // 3. Mensajes de Chat de YouTube
         if (data.event === 'chat_message') {
-            appendChatMessage(data.author, data.text);
-            if (viewerCountBadge && data.viewers !== undefined) {
-                viewerCountBadge.textContent = `${data.viewers} Espectadores`;
-            }
+            appendChatMessage(data.author || data.autor, data.text || data.texto);
+            return;
+        }
+
+        // 3b. Espectadores reales de YouTube
+        if (data.event === 'espectadores') {
+            updateViewers(data.viewers);
+            return;
+        }
+
+        // 3c. Estado de la cola de IA (quién responde, quién está en pausa)
+        if (data.event === 'ia_estado') {
+            renderProviders({ proveedores: data.proveedores });
+            refreshFuelMeter();
             return;
         }
 
@@ -345,13 +832,20 @@
 
         // 5. Sugerencia emitida al widget
         if (data.event === 'nueva_sugerencia') {
-            showToast(`Sugerencia generada (#${data.id}): ${data.texto}`, 'info');
+            const origin = data.proveedor_nombre
+                ? `${data.proveedor_nombre} (${data.modelo})`
+                : (data.fuente === 'sqlite_cache' ? 'caché local' : 'banco semilla');
+            if (lastSuggestionOriginEl) {
+                lastSuggestionOriginEl.textContent = `${origin} · ahora`;
+            }
+            showToast(`Sugerencia #${data.id} de ${origin}: ${data.texto}`, 'info');
             refreshFuelMeter();
+            loadProviders();
             return;
         }
 
         // 6. Validación de 30s completada
-        if (data.event === 'sugerencia_evaluada') {
+        if (data.event === 'sugerencia_evaluada' || data.event === 'validacion_resultado') {
             const toastType = data.estado === 'Aceptada' ? 'success' : 'warning';
             showToast(`Sugerencia #${data.sugerencia_id}: ${data.estado} (Score: ${data.score})`, toastType);
             return;
@@ -489,6 +983,7 @@
                 const data = await res.json();
                 if (res.ok && data.success) {
                     setChatConnectedState(true, data.video_id);
+                    updateViewers({ estado: 'esperando', espectadores: 0, modo: 'solo', antiguedad_segundos: null, mensaje: '' });
                     showToast(`Conectado al chat: ${data.video_id}`, 'success');
                 } else {
                     showToast(data.detail || data.message || 'Fallo al conectar al chat', 'error');
@@ -579,44 +1074,6 @@
             } catch (e) {
                 showToast('Error de red al guardar configuración', 'error');
             }
-        });
-    }
-
-    // Guardar API Key de Gemini
-    if (btnSaveApiKey) {
-        btnSaveApiKey.addEventListener('click', async () => {
-            const key = apiKeyInput.value.trim();
-            if (!key) {
-                showToast('Ingresa una API Key válida', 'warning');
-                return;
-            }
-
-            try {
-                const res = await fetch('/api/config', {
-                    method: 'PUT',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ api_key: key })
-                });
-                const data = await res.json();
-                if (data.success) {
-                    showToast('Clave API de Gemini guardada correctamente', 'success');
-                    apiKeyInput.value = '';
-                    keyStatusBadge.className = 'status-pill status-active';
-                    keyStatusBadge.innerHTML = '<span class="status-dot"></span> Clave Configurada';
-                    await refreshFuelMeter();
-                }
-            } catch (e) {
-                showToast('Error al guardar API Key', 'error');
-            }
-        });
-    }
-
-    // Ver / Ocultar API Key
-    if (btnToggleKeyVisibility) {
-        btnToggleKeyVisibility.addEventListener('click', () => {
-            const type = apiKeyInput.getAttribute('type') === 'password' ? 'text' : 'password';
-            apiKeyInput.setAttribute('type', type);
-            btnToggleKeyVisibility.textContent = type === 'password' ? '👁' : '🔒';
         });
     }
 
@@ -838,6 +1295,8 @@
     window.addEventListener('DOMContentLoaded', () => {
         loadConfiguration();
         connectWebSocket();
+        // Refresco periódico de pausas y del proveedor activo
+        setInterval(() => { loadProviders(); refreshFuelMeter(); }, 20000);
     });
 
 })();

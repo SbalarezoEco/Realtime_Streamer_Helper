@@ -46,17 +46,21 @@ class AppStateManager:
         # Nivel acústico en tiempo real (para el VU-Meter del frontend)
         self.current_audio_rms: float = 0.0
 
-        # Salvaguarda de Cuota y Resiliencia (Circuit Breaker & Buffer Dinámico)
-        self.circuit_breaker_status: str = "CLOSED"  # CLOSED, OPEN, HALF_OPEN
-        self.quota_exhausted: bool = False
-        self.circuit_cooldown_until: float = 0.0
-        self.circuit_failure_count: int = 0
+        # Búfer dinámico de sugerencias de IA (cada elemento guarda texto, proveedor y modelo).
+        # Las pausas por cuota/tráfico viven en el enrutador de IA, una por proveedor.
         self.stream_category: str = "gaming_general"
         self.stream_title: str = ""
-        self._suggestion_buffer: Dict[str, deque[str]] = {
+        self._suggestion_buffer: Dict[str, deque[Dict[str, Any]]] = {
             "ancla_narrativa": deque(),
             "rompehielos": deque()
         }
+
+        # Espectadores reales de YouTube (lectura periódica sin cuota de Google)
+        self.viewers_status: str = "sin_video"   # ok | oculto | terminado | error | sin_video | simulado
+        self.viewers_updated_at: float = 0.0     # epoch de la última lectura válida
+        self.viewers_video_id: str = ""          # video al que pertenece el último valor
+        self.viewers_message: str = ""
+        self.viewers_stale_after_seconds: float = 300.0
 
         # Tareas en segundo plano activas
         self._background_tasks: List[asyncio.Task] = []
@@ -185,67 +189,103 @@ class AppStateManager:
                 logger.info(f"Sugerencia IGNORADA. Consecutivas ignoradas: {self.consecutive_ignored_suggestions}")
 
     # ==========================================================================
-    # Métodos de Resiliencia, Buffer Dinámico y Circuit Breaker
+    # Búfer dinámico de sugerencias (con origen) y espectadores
     # ==========================================================================
 
-    def is_circuit_open(self) -> bool:
-        """Determina si el Circuit Breaker está abierto impidiendo llamadas remotas."""
-        if self.circuit_breaker_status == "OPEN":
-            # Si el tiempo de enfriamiento ya transcurrió, pasamos a HALF_OPEN
-            if time.monotonic() >= self.circuit_cooldown_until:
-                self.circuit_breaker_status = "HALF_OPEN"
-                logger.info("Circuit Breaker pasó a estado HALF_OPEN (probando recuperación).")
-                return False
-            return True
-        return False
+    @staticmethod
+    def _buffer_key(suggestion_type: str) -> str:
+        return "rompehielos" if "rompe" in suggestion_type.lower() else "ancla_narrativa"
 
-    def trip_circuit_breaker(self, is_429: bool = False, cooldown_seconds: float = 1800.0) -> None:
-        """Abre el Circuit Breaker al detectar errores de cuota (429) o indisponibilidad (503)."""
-        self.circuit_failure_count += 1
-        self.circuit_breaker_status = "OPEN"
-        self.circuit_cooldown_until = time.monotonic() + cooldown_seconds
-        if is_429:
-            self.quota_exhausted = True
-            logger.warning(
-                f"Circuit Breaker ABIERTO por agotamiento de cuota (429). "
-                f"Modo Salvaguarda Local activado por {int(cooldown_seconds)}s."
-            )
-        else:
-            logger.warning(
-                f"Circuit Breaker ABIERTO por fallo del servicio LLM (consecutivos: {self.circuit_failure_count}). "
-                f"Modo Salvaguarda Local activado por {int(cooldown_seconds)}s."
-            )
-
-    def reset_circuit_breaker(self) -> None:
-        """Restablece el Circuit Breaker a estado CLOSED tras una llamada exitosa."""
-        self.circuit_breaker_status = "CLOSED"
-        self.quota_exhausted = False
-        self.circuit_failure_count = 0
-        self.circuit_cooldown_until = 0.0
-
-    def add_buffered_suggestions(self, suggestion_type: str, items: List[str]) -> None:
-        """Agrega sugerencias generadas en lote al búfer en memoria."""
-        key = "rompehielos" if "rompe" in suggestion_type.lower() else "ancla_narrativa"
+    def add_buffered_suggestions(
+        self,
+        suggestion_type: str,
+        items: List[Any],
+        proveedor: Optional[str] = None,
+        modelo: Optional[str] = None
+    ) -> None:
+        """Agrega sugerencias al búfer. Cada una conserva el proveedor y modelo que la generó."""
+        key = self._buffer_key(suggestion_type)
         buffer_deque = self._suggestion_buffer.setdefault(key, deque())
-        for text in items:
-            clean = text.strip()
-            if clean and clean not in buffer_deque:
-                buffer_deque.append(clean)
+        existing = {entry["texto"] for entry in buffer_deque}
+        for item in items:
+            if isinstance(item, dict):
+                text = str(item.get("texto", "")).strip()
+                entry = {
+                    "texto": text,
+                    "proveedor": item.get("proveedor", proveedor),
+                    "modelo": item.get("modelo", modelo),
+                }
+            else:
+                text = str(item).strip()
+                entry = {"texto": text, "proveedor": proveedor, "modelo": modelo}
+            if text and text not in existing:
+                buffer_deque.append(entry)
+                existing.add(text)
         logger.info(f"Búfer de {key} actualizado. Total en cola: {len(buffer_deque)}")
 
-    def pop_buffered_suggestion(self, suggestion_type: str) -> Optional[str]:
-        """Extrae la siguiente sugerencia del búfer si está disponible."""
-        key = "rompehielos" if "rompe" in suggestion_type.lower() else "ancla_narrativa"
-        buffer_deque = self._suggestion_buffer.get(key)
-        if buffer_deque and len(buffer_deque) > 0:
+    def pop_buffered_item(self, suggestion_type: str) -> Optional[Dict[str, Any]]:
+        """Extrae la siguiente sugerencia del búfer con su proveedor y modelo."""
+        buffer_deque = self._suggestion_buffer.get(self._buffer_key(suggestion_type))
+        if buffer_deque:
             return buffer_deque.popleft()
         return None
+
+    def pop_buffered_suggestion(self, suggestion_type: str) -> Optional[str]:
+        """Extrae solo el texto de la siguiente sugerencia del búfer."""
+        item = self.pop_buffered_item(suggestion_type)
+        return item["texto"] if item else None
+
+    def clear_suggestion_buffer(self) -> None:
+        """Vacía el búfer (al cambiar categoría o idioma las sugerencias ya no aplican)."""
+        for buffer_deque in self._suggestion_buffer.values():
+            buffer_deque.clear()
 
     def get_buffer_counts(self) -> Dict[str, int]:
         """Retorna el número de sugerencias disponibles en cada búfer."""
         return {
             "ancla_narrativa": len(self._suggestion_buffer.get("ancla_narrativa", [])),
             "rompehielos": len(self._suggestion_buffer.get("rompehielos", []))
+        }
+
+    def set_viewers(self, video_id: str, count: Optional[int], status: str, message: str = "") -> None:
+        """Registra una lectura de espectadores.
+
+        - Con número válido: se guarda junto a su hora y su video.
+        - Sin número (contador oculto, error, directo terminado): se conserva el último valor solo
+          si es del mismo video; si el video cambió, se descarta para no mezclar directos.
+        """
+        if video_id != self.viewers_video_id:
+            self.concurrent_viewers = 0
+            self.viewers_updated_at = 0.0
+            self.viewers_video_id = video_id
+        if count is not None and count >= 0:
+            self.concurrent_viewers = int(count)
+            self.viewers_updated_at = time.time()
+        self.viewers_status = status
+        self.viewers_message = message
+
+    def reset_viewers(self) -> None:
+        """Olvida los espectadores (al desconectar o cambiar de directo)."""
+        self.concurrent_viewers = 0
+        self.viewers_status = "sin_video"
+        self.viewers_updated_at = 0.0
+        self.viewers_video_id = ""
+        self.viewers_message = ""
+
+    def get_viewers_summary(self) -> Dict[str, Any]:
+        """Espectadores, antigüedad del dato y modo de audiencia (solo / comunidad)."""
+        now = time.time()
+        age = round(now - self.viewers_updated_at, 1) if self.viewers_updated_at else None
+        is_stale = age is not None and age > self.viewers_stale_after_seconds
+        return {
+            "espectadores": self.concurrent_viewers,
+            "estado": self.viewers_status,
+            "mensaje": self.viewers_message,
+            "video_id": self.viewers_video_id,
+            "actualizado_en": round(self.viewers_updated_at, 1) if self.viewers_updated_at else None,
+            "antiguedad_segundos": age,
+            "dato_antiguo": is_stale,
+            "modo": "solo" if self.concurrent_viewers <= 1 else "comunidad",
         }
 
     def get_status_summary(self) -> Dict[str, Any]:
@@ -268,8 +308,7 @@ class AppStateManager:
             "is_evaluating_validation": self.is_evaluating_validation,
             "current_audio_rms": round(self.current_audio_rms, 4),
             "messages_in_window": len(self._chat_window),
-            "circuit_breaker_status": self.circuit_breaker_status,
-            "quota_exhausted": self.quota_exhausted,
             "stream_category": self.stream_category,
-            "buffer_counts": self.get_buffer_counts()
+            "buffer_counts": self.get_buffer_counts(),
+            "viewers": self.get_viewers_summary()
         }
