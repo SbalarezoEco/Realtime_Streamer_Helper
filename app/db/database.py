@@ -54,6 +54,7 @@ async def init_db(db_path: str | None = None) -> None:
         await _add_column_if_missing(db, "Registro_Sugerencias_LLM", "fuente", "TEXT DEFAULT ''")
         await _add_column_if_missing(db, "Registro_Sugerencias_LLM", "proveedor", "TEXT DEFAULT ''")
         await _add_column_if_missing(db, "Registro_Sugerencias_LLM", "modelo", "TEXT DEFAULT ''")
+        await _add_column_if_missing(db, "Proveedores_IA", "clave_borrada", "INTEGER DEFAULT 0")
 
         # Comprobar si ya existe una configuración de usuario
         async with db.execute("SELECT COUNT(*) AS total FROM Configuracion_Usuario") as cursor:
@@ -136,7 +137,10 @@ async def _seed_providers(db: aiosqlite.Connection) -> None:
 
     - La clave de Gemini guardada en la versión anterior (Configuracion_Usuario.api_key) pasa a la
       fila de Gemini y se borra de la tabla antigua para que el secreto no quede duplicado.
-    - Las claves del .env solo rellenan proveedores que todavía no tienen clave guardada.
+    - Las claves del .env solo rellenan proveedores que todavía no tienen clave guardada y cuya
+      clave no se quitó a propósito desde el panel («Quitar clave» marca `clave_borrada = 1`).
+      Sin esa marca, cada reinicio resucitaría la clave del .env y volvería a gastar cuota sin que
+      el usuario lo pidiera. Guardar una clave nueva quita la marca.
     """
     settings = get_settings()
     env_keys = {
@@ -146,7 +150,7 @@ async def _seed_providers(db: aiosqlite.Connection) -> None:
         "openai": settings.openai_api_key,
     }
 
-    async with db.execute("SELECT proveedor, posicion, api_key FROM Proveedores_IA;") as cursor:
+    async with db.execute("SELECT proveedor, posicion, api_key, clave_borrada FROM Proveedores_IA;") as cursor:
         rows = await cursor.fetchall()
     existing = {row["proveedor"]: row for row in rows}
     next_position = max((row["posicion"] for row in rows), default=-1) + 1
@@ -169,15 +173,17 @@ async def _seed_providers(db: aiosqlite.Connection) -> None:
                 )
                 next_position += 1
                 current_key = ""
+                key_removed = False
             else:
                 current_key = (existing[provider_id]["api_key"] or "").strip()
+                key_removed = bool(existing[provider_id]["clave_borrada"])
 
             seed_key = ""
             if provider_id == "gemini" and legacy_gemini_key:
                 seed_key = legacy_gemini_key
             elif env_keys.get(provider_id):
                 seed_key = env_keys[provider_id]
-            if seed_key and not current_key:
+            if seed_key and not current_key and not key_removed:
                 await db.execute(
                     "UPDATE Proveedores_IA SET api_key = ?, updated_at = CURRENT_TIMESTAMP WHERE proveedor = ?;",
                     (seed_key, provider_id),

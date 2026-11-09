@@ -192,6 +192,15 @@ async def save_suggestion(
         return cursor.lastrowid or 0
 
 
+async def delete_suggestion(suggestion_id: int, db_path: str | None = None) -> None:
+    """Borra del registro una sugerencia guardada que finalmente no se emitió."""
+    if not suggestion_id:
+        return
+    async with get_db_connection(db_path) as db:
+        await db.execute("DELETE FROM Registro_Sugerencias_LLM WHERE id = ?;", (suggestion_id,))
+        await db.commit()
+
+
 async def get_session_suggestions(
     sesion_id: str,
     db_path: str | None = None
@@ -525,6 +534,9 @@ async def update_provider_config(
                     config_changed = True
 
             set_clauses = [f"{field} = ?" for field in filtered]
+            if "api_key" in filtered:
+                # Clave vacía = «Quitar clave»: el arranque ya no la rellenará desde el .env
+                set_clauses.append(f"clave_borrada = {0 if filtered['api_key'] else 1}")
             if config_changed:
                 set_clauses += ["pausa_hasta = 0", "pausa_tipo = ''", "pausa_detalle = ''"]
             set_clauses.append("updated_at = CURRENT_TIMESTAMP")

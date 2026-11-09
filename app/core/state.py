@@ -3,7 +3,7 @@
 import time
 import asyncio
 from collections import deque
-from typing import Optional, Dict, Any, List
+from typing import Optional, Dict, Any, List, Set
 from app.core.logging_config import logger
 
 
@@ -188,6 +188,13 @@ class AppStateManager:
             }
             self.is_evaluating_validation = True
             logger.info(f"Sugerencia #{suggestion_id} emitida hacia OBS ({suggestion_type}).")
+
+    async def discard_emitted_suggestion(self, suggestion_ids: Set[int]) -> None:
+        """Anula una emisión registrada que al final no llegó a OBS (su contexto caducó)."""
+        async with self._lock:
+            if self.active_suggestion and self.active_suggestion.get("id") in suggestion_ids:
+                self.active_suggestion = None
+                self.is_evaluating_validation = False
 
     async def record_validation_completed(self, is_accepted: bool) -> None:
         """Registra el fin de la ventana de evaluación y ajusta el contador anti-spam."""

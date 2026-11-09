@@ -104,6 +104,7 @@ CREATE TABLE IF NOT EXISTS Proveedores_IA (
     pausa_hasta REAL DEFAULT 0,
     pausa_tipo TEXT DEFAULT '',
     pausa_detalle TEXT DEFAULT '',
+    clave_borrada INTEGER DEFAULT 0,
     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
 """

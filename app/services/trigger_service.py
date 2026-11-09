@@ -11,6 +11,7 @@ from app.services.validator_service import ValidatorService
 from app.db.crud import (
     get_user_config,
     save_suggestion,
+    delete_suggestion,
     get_next_cached_suggestion,
     record_cached_suggestion_used,
     save_cached_suggestions
@@ -247,30 +248,17 @@ class TriggerService:
         except Exception as exc:
             logger.error(f"Error inesperado en el bucle del gatillo: {exc}")
 
-    async def fire_trigger(
-        self,
-        language: Optional[str] = None,
-        is_manual: bool = False
-    ) -> Optional[Dict[str, Any]]:
-        """Ejecuta la generación y emisión de una sugerencia hacia OBS con salvaguarda en 5 capas."""
-        if not self.state.is_session_active:
-            logger.warning("Intento de disparar sugerencia sin una sesión activa.")
-            return None
+    # Si la categoría o el idioma cambian mientras se elige la sugerencia, se vuelve a elegir
+    # como mucho estas veces; si siguen cambiando, no se emite nada (nunca contenido caducado).
+    MAX_CONTEXT_RETRIES = 3
 
-        # 1. Obtener contexto de la sesión y audiencia
-        viewers = self.state.concurrent_viewers
-        is_solo = viewers <= 1
-        suggestion_type = "ancla_narrativa" if is_solo else "rompehielos"
-        category = getattr(self.state, "stream_category", "gaming_general") or "gaming_general"
-        stream_title = getattr(self.state, "stream_title", "")
+    async def _select_suggestion(self, suggestion_type: str, category: str, is_solo: bool) -> Dict[str, Any]:
+        """Elige texto y origen por capas: búfer, cola de IA, caché SQLite y banco semilla.
 
-        self.state.set_suggestion_context(None, language)
-        suggestion_text = ""
-        tokens_used = 0
+        No emite nada: el llamador comprueba después que el contexto con el que se eligió
+        (categoría, idioma y generación del búfer) sigue vigente.
+        """
         fuente = ""
-        proveedor: Optional[str] = None
-        modelo: Optional[str] = None
-
         # CAPA 1: Búfer dinámico precargado en memoria (0 ms / 0 llamadas)
         item = self.state.pop_buffered_item(suggestion_type)
         if item:
@@ -293,61 +281,123 @@ class TriggerService:
                     fuente = f"{item.get('proveedor') or 'ia'}_batch"
 
         if item:
-            suggestion_text = item["texto"]
-            proveedor = item.get("proveedor") or None
-            modelo = item.get("modelo") or None
+            return {
+                "texto": item["texto"],
+                "fuente": fuente,
+                "proveedor": item.get("proveedor") or None,
+                "modelo": item.get("modelo") or None,
+                "item": item,
+            }
 
         # CAPA 3: Caché persistente en SQLite (prioriza sugerencias históricas menos usadas)
-        if not suggestion_text:
-            try:
-                cached_text = await get_next_cached_suggestion(
-                    categoria=category,
-                    tipo_sugerencia=suggestion_type,
-                    db_path=self.db_path
-                )
-                if cached_text:
-                    suggestion_text = cached_text
-                    fuente = "sqlite_cache"
-                    await record_cached_suggestion_used(cached_text, db_path=self.db_path)
-                    logger.info(f"Sugerencia servida desde SQLite Caché: '{suggestion_text[:45]}...'")
-            except Exception as cache_err:
-                logger.debug(f"Error consultando caché SQLite: {cache_err}")
+        try:
+            cached_text = await get_next_cached_suggestion(
+                categoria=category,
+                tipo_sugerencia=suggestion_type,
+                db_path=self.db_path
+            )
+            if cached_text:
+                logger.info(f"Sugerencia servida desde SQLite Caché: '{cached_text[:45]}...'")
+                return {"texto": cached_text, "fuente": "sqlite_cache", "proveedor": None, "modelo": None}
+        except Exception as cache_err:
+            logger.debug(f"Error consultando caché SQLite: {cache_err}")
 
         # CAPA 4: Banco Semilla Frío en memoria (100% garantizado en t=0)
-        if not suggestion_text:
-            from app.core.seed_bank import get_random_seed_suggestion
-            suggestion_text = get_random_seed_suggestion(category=category, is_solo=is_solo)
-            fuente = "seed_bank_offline"
-            logger.info(f"Sugerencia servida desde Banco Semilla Frío: '{suggestion_text[:45]}...'")
+        from app.core.seed_bank import get_random_seed_suggestion
+        seed_text = get_random_seed_suggestion(category=category, is_solo=is_solo)
+        logger.info(f"Sugerencia servida desde Banco Semilla Frío: '{seed_text[:45]}...'")
+        return {"texto": seed_text, "fuente": "seed_bank_offline", "proveedor": None, "modelo": None}
+
+    async def fire_trigger(
+        self,
+        language: Optional[str] = None,
+        is_manual: bool = False
+    ) -> Optional[Dict[str, Any]]:
+        """Ejecuta la generación y emisión de una sugerencia hacia OBS con salvaguarda en 5 capas.
+
+        La categoría y el idioma se capturan junto con la generación del búfer antes de elegir.
+        Elegir puede esperar a la IA, a SQLite o al bloqueo del estado; si durante cualquiera de
+        esas esperas cambia el contexto, lo elegido se descarta (también su fila en el registro)
+        y se vuelve a elegir con el contexto nuevo. Entre la última comprobación y el envío a OBS
+        no hay ningún `await`, así que lo que se emite siempre corresponde al contexto vigente.
+        """
+        if not self.state.is_session_active:
+            logger.warning("Intento de disparar sugerencia sin una sesión activa.")
+            return None
+
+        # Solo el idioma pedido por el llamador; en los reintentos manda lo que haya en el estado
+        self.state.set_suggestion_context(None, language)
+        stream_title = getattr(self.state, "stream_title", "")
+        tokens_used = 0
+        discarded_ids: Set[int] = set()
+        selection: Optional[Dict[str, Any]] = None
+
+        for attempt in range(1, self.MAX_CONTEXT_RETRIES + 1):
+            # 1. Contexto de la sesión y audiencia en este intento
+            context = self._current_context()
+            _, category, _ = context
+            viewers = self.state.concurrent_viewers
+            is_solo = viewers <= 1
+            suggestion_type = "ancla_narrativa" if is_solo else "rompehielos"
+
+            selection = await self._select_suggestion(suggestion_type, category, is_solo)
+
+            # 2. Guardar en SQLite en la tabla Registro_Sugerencias_LLM
+            sug_id = 0
+            if self.state.is_buffer_context_current(*context):
+                try:
+                    sug_id = await save_suggestion(
+                        sesion_id=self.state.session_id or "sesion_default",
+                        texto_sugerencia=selection["texto"],
+                        espectadores=viewers,
+                        tokens_usados=tokens_used,
+                        tipo_sugerencia=suggestion_type,
+                        db_path=self.db_path,
+                        fuente=selection["fuente"],
+                        proveedor=selection["proveedor"] or "",
+                        modelo=selection["modelo"] or ""
+                    )
+                except Exception as db_err:
+                    logger.error(f"Error al guardar sugerencia en SQLite: {db_err}")
+
+            # 3. Actualizar estado y activar ventana de evaluación
+            if self.state.is_buffer_context_current(*context):
+                await self.state.record_suggestion_emitted(
+                    suggestion_id=sug_id,
+                    text=selection["texto"],
+                    suggestion_type=suggestion_type,
+                    viewers=viewers
+                )
+                if self.state.is_buffer_context_current(*context):
+                    break  # contexto estable: desde aquí hasta OBS no hay más esperas
+
+            # El contexto cambió durante una espera: lo elegido ya no vale
+            logger.info(
+                f"Sugerencia descartada antes de emitirse (intento {attempt}): se eligió para "
+                f"«{category}» y la categoría o el idioma cambiaron mientras se preparaba."
+            )
+            discarded_ids.add(sug_id)
+            try:
+                await delete_suggestion(sug_id, db_path=self.db_path)
+            except Exception as db_err:
+                logger.debug(f"No se pudo borrar la sugerencia descartada: {db_err}")
+            selection = None
+        else:
+            await self.state.discard_emitted_suggestion(discarded_ids)
+            logger.warning(
+                "No se emitió sugerencia: la categoría o el idioma cambiaron en cada uno de los "
+                f"{self.MAX_CONTEXT_RETRIES} intentos. El siguiente disparo usará el contexto nuevo."
+            )
+            return None
+
+        suggestion_text = selection["texto"]
+        fuente = selection["fuente"]
+        proveedor: Optional[str] = selection["proveedor"]
+        modelo: Optional[str] = selection["modelo"]
 
         # Reponer el búfer en segundo plano si se está quedando vacío
         if self.state.get_buffer_counts()[suggestion_type] < self.LOW_BUFFER_WATERMARK:
             self.ensure_refill()
-
-        # 3. Guardar en SQLite en la tabla Registro_Sugerencias_LLM
-        sug_id = 0
-        try:
-            sug_id = await save_suggestion(
-                sesion_id=self.state.session_id or "sesion_default",
-                texto_sugerencia=suggestion_text,
-                espectadores=viewers,
-                tokens_usados=tokens_used,
-                tipo_sugerencia=suggestion_type,
-                db_path=self.db_path,
-                fuente=fuente,
-                proveedor=proveedor or "",
-                modelo=modelo or ""
-            )
-        except Exception as db_err:
-            logger.error(f"Error al guardar sugerencia en SQLite: {db_err}")
-
-        # 4. Actualizar estado y activar ventana de evaluación
-        await self.state.record_suggestion_emitted(
-            suggestion_id=sug_id,
-            text=suggestion_text,
-            suggestion_type=suggestion_type,
-            viewers=viewers
-        )
 
         event_payload = {
             "event": "nueva_sugerencia",
@@ -381,6 +431,13 @@ class TriggerService:
 
             # Notificar también al panel de control
             await self.ws_manager.broadcast_to_dashboards(event_payload)
+
+        # Contar el uso de la caché solo cuando la sugerencia se emitió de verdad
+        if fuente == "sqlite_cache":
+            try:
+                await record_cached_suggestion_used(suggestion_text, db_path=self.db_path)
+            except Exception as cache_err:
+                logger.debug(f"No se pudo registrar el uso de la caché: {cache_err}")
 
         # 6. Lanzar la ventana de validación de 30 segundos
         self.validator_service.start_validation(
