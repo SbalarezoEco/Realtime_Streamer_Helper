@@ -427,17 +427,34 @@ class LLMService:
             return False
         health = self._health[provider.id]
         health.consecutive_failures += 1
+        now = self._clock()
         seconds = compute_pause(error, health.consecutive_failures)
-        health.paused_until = self._clock() + seconds
-        health.pause_type = pause_type(error)
-        health.pause_detail = lp.sanitize(error.message, provider.api_key)
-        health.last_error = health.pause_detail
+        new_until = now + seconds
+        kind = pause_type(error)
+        detail = lp.sanitize(error.message, provider.api_key)
+        health.last_error = detail
+        # Un fallo nunca acorta una pausa vigente: con lotes simultáneos, el timeout de una petición
+        # antigua puede llegar después de un 429 con Retry-After de horas. Se conserva el
+        # vencimiento más largo junto con su motivo (en memoria y en SQLite).
+        keep_current = health.paused_until > now and health.paused_until >= new_until
+        if not keep_current:
+            health.paused_until = new_until
+            health.pause_type = kind
+            health.pause_detail = detail
+        # El fallo es más nuevo que cualquier petición ya enviada: sus éxitos tampoco quitan la pausa
         health.pause_seq = self._next_health_seq()
-        logger.warning(
-            f"IA {PROVIDERS[provider.id].nombre} ({provider.model}) falló: "
-            f"{PAUSE_LABELS.get(health.pause_type, health.pause_type)} — {health.pause_detail.rstrip('.')}. "
-            f"En pausa {int(seconds)} s."
-        )
+        label = PAUSE_LABELS.get(kind, kind)
+        if keep_current:
+            logger.warning(
+                f"IA {PROVIDERS[provider.id].nombre} ({provider.model}) falló: {label} — "
+                f"{detail.rstrip('.')}. Se mantiene la pausa más larga ya vigente "
+                f"({health.pause_type}, {int(health.paused_until - now)} s restantes)."
+            )
+        else:
+            logger.warning(
+                f"IA {PROVIDERS[provider.id].nombre} ({provider.model}) falló: {label} — "
+                f"{detail.rstrip('.')}. En pausa {int(seconds)} s."
+            )
         await self._save_pause(provider, health)
         return True
 
