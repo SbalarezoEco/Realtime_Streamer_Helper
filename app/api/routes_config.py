@@ -18,8 +18,18 @@ from app.core.logging_config import logger
 
 router = APIRouter(prefix="/api/config", tags=["Configuration"])
 
-# Serializa los cambios de la cola de IA (dos pestañas guardando a la vez no se pisan a medias)
-_provider_lock = asyncio.Lock()
+
+def _provider_lock(request: Request) -> asyncio.Lock:
+    """Bloqueo de la cola de IA de esta app: serializa escrituras y recargas desde SQLite.
+
+    Vive en `app.state` (uno por app y bucle de eventos) en lugar de ser global del módulo.
+    """
+    lock = getattr(request.app.state, "provider_lock", None)
+    if lock is None:
+        lock = asyncio.Lock()
+        request.app.state.provider_lock = lock
+    return lock
+
 
 # Campos que nunca se devuelven al navegador
 SECRET_FIELDS = {"api_key"}
@@ -79,8 +89,13 @@ class ProviderUpdateRequest(BaseModel):
         return _clean_key(v)
 
 
-async def _sync_router(request: Request) -> None:
-    """Recarga la cola de IA en memoria desde SQLite (una sola asignación atómica)."""
+async def _reload_router_locked(request: Request) -> None:
+    """Recarga la cola de IA en memoria desde SQLite. Exige tener `_provider_lock(request)`.
+
+    La lectura y la aplicación ocurren dentro del mismo bloqueo que las escrituras: así una
+    lectura lenta nunca puede aplicar una instantánea anterior encima de un cambio ya guardado
+    (lo que devolvería en memoria una clave sustituida, el orden viejo o pausas pasadas).
+    """
     llm_service = getattr(request.app.state, "llm_service", None)
     if llm_service is None:
         return
@@ -91,6 +106,12 @@ async def _sync_router(request: Request) -> None:
         return
     if configs:
         llm_service.apply_saved_configs(configs, restore_pauses=True)
+
+
+async def _sync_router(request: Request) -> None:
+    """Recarga la cola de IA serializada con las escrituras (para endpoints de solo lectura)."""
+    async with _provider_lock(request):
+        await _reload_router_locked(request)
 
 
 def _providers_payload(request: Request) -> Dict[str, Any]:
@@ -124,9 +145,9 @@ async def update_configuration(payload: UpdateConfigRequest, request: Request):
     # Compatibilidad: api_key suelta = clave de Gemini, guardada en la cola de proveedores
     legacy_key = updates.pop("api_key", None)
     if legacy_key:  # vacío = sin cambios (para borrar una clave está «Quitar clave»)
-        async with _provider_lock:
+        async with _provider_lock(request):
             await update_provider_config("gemini", {"api_key": legacy_key})
-            await _sync_router(request)
+            await _reload_router_locked(request)
 
     previous = await get_user_config()
 
@@ -174,12 +195,12 @@ async def list_providers(request: Request):
 @router.put("/providers/order")
 async def update_provider_order(payload: ProviderOrderRequest, request: Request):
     """Guarda el nuevo orden de la cola (los 4 proveedores, sin repetir) de forma atómica."""
-    async with _provider_lock:
+    async with _provider_lock(request):
         try:
             await save_provider_order(payload.orden)
         except ValueError as err:
             raise HTTPException(status_code=422, detail=str(err))
-        await _sync_router(request)
+        await _reload_router_locked(request)
     logger.info(f"Nuevo orden de IA: {' → '.join(payload.orden)}")
     return {"success": True, **_providers_payload(request)}
 
@@ -203,9 +224,9 @@ async def update_provider(provider_id: str, payload: ProviderUpdateRequest, requ
     if not updates:
         return {"success": True, "message": "Sin cambios que aplicar.", **_providers_payload(request)}
 
-    async with _provider_lock:
+    async with _provider_lock(request):
         await update_provider_config(provider_id, updates)
-        await _sync_router(request)
+        await _reload_router_locked(request)
 
     changed = ", ".join("clave" if k == "api_key" else k for k in updates)
     logger.info(f"Proveedor {PROVIDERS[provider_id].nombre} actualizado ({changed}).")

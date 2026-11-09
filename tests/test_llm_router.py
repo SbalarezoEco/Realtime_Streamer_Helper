@@ -190,6 +190,44 @@ async def test_timeout_moves_to_next_provider_within_budget():
 
 
 @pytest.mark.asyncio
+async def test_dripping_response_is_cut_by_total_deadline():
+    """Un servidor que entrega bytes antes de cada vencimiento de httpx no puede alargar la llamada."""
+    import time
+
+    async def drip():
+        yield b'{"candidates": ['
+        while True:  # nunca termina, pero nunca deja pasar 0.2 s sin enviar algo
+            await asyncio.sleep(0.05)
+            yield b" "
+
+    fake = FakeProviders({"gemini": lambda request: httpx.Response(200, content=drip())})
+    router = make_router(["gemini", "groq"], fake=fake, clock=FakeClock())
+    router.BATCH_CALL_TIMEOUT = 0.3
+
+    started = time.monotonic()
+    result = await asyncio.wait_for(router.generate_suggestion_batch(), timeout=5)
+    assert time.monotonic() - started < 2
+    assert result["proveedor"] == "groq"
+    assert fake.calls == ["gemini", "groq"]
+    assert {p["id"]: p for p in router.provider_status()}["gemini"]["pausa"]["tipo"] == lp.RED
+
+
+@pytest.mark.asyncio
+async def test_test_button_is_cut_by_total_deadline():
+    async def drip():
+        while True:
+            await asyncio.sleep(0.05)
+            yield b" "
+
+    fake = FakeProviders({"claude": lambda request: httpx.Response(200, content=drip())})
+    router = make_router(["claude"], fake=fake, clock=FakeClock())
+    router.CHECK_TIMEOUT = 0.3
+    result = await asyncio.wait_for(router.check_provider("claude"), timeout=5)
+    assert result["ok"] is False
+    assert result["tipo"] == lp.RED
+
+
+@pytest.mark.asyncio
 async def test_each_provider_tried_at_most_once_per_chain_and_all_fail():
     fake = FakeProviders({pid: error(503, "down") for pid in ALL})
     router = make_router(ALL, fake=fake)

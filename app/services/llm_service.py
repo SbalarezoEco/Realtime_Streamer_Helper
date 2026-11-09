@@ -438,10 +438,18 @@ class LLMService:
                 continue  # otra cadena lo pausó mientras esta avanzaba
             timeout = min(call_timeout, remaining)
             try:
-                reply = await lp.generate(
-                    self._http(), provider.id, provider.api_key, provider.model,
-                    system, prompt, json_mode=json_mode, max_tokens=max_tokens, timeout=timeout,
-                )
+                # El timeout de httpx solo limita cada espera de red (un servidor que gotea
+                # bytes nunca lo agota); wait_for impone el plazo total y cancela la llamada.
+                try:
+                    reply = await asyncio.wait_for(
+                        lp.generate(
+                            self._http(), provider.id, provider.api_key, provider.model,
+                            system, prompt, json_mode=json_mode, max_tokens=max_tokens, timeout=timeout,
+                        ),
+                        timeout=timeout,
+                    )
+                except asyncio.TimeoutError:
+                    raise lp.ProviderError(lp.RED, f"sin respuesta completa en {int(timeout)} s")
                 data = None
                 if parse is not None:
                     try:
@@ -480,7 +488,14 @@ class LLMService:
             return {"ok": False, "tipo": "sin_clave", "mensaje": "Primero guarda una clave para este proveedor."}
         version = self._config_version[provider.id]
         try:
-            await lp.check_key(self._http(), provider.id, provider.api_key, provider.model, timeout=self.CHECK_TIMEOUT)
+            try:
+                await asyncio.wait_for(
+                    lp.check_key(self._http(), provider.id, provider.api_key, provider.model,
+                                 timeout=self.CHECK_TIMEOUT),
+                    timeout=self.CHECK_TIMEOUT,
+                )
+            except asyncio.TimeoutError:
+                raise lp.ProviderError(lp.RED, f"sin respuesta completa en {int(self.CHECK_TIMEOUT)} s")
         except lp.ProviderError as error:
             kind = pause_type(error)
             if error.kind in CONFIG_PAUSE_TYPES:

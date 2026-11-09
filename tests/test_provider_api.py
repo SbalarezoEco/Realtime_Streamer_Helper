@@ -225,3 +225,40 @@ async def test_empty_legacy_key_does_not_erase_and_foreign_sites_are_blocked(db_
         local = {"Origin": "http://localhost:8000", "Access-Control-Request-Method": "PATCH"}
         res = await client.options("/api/config/providers/gemini", headers=local)
         assert res.headers.get("access-control-allow-origin") == "http://localhost:8000"
+
+
+@pytest.mark.asyncio
+async def test_slow_read_cannot_restore_a_replaced_key(db_file, monkeypatch):
+    """Una recarga lenta (GET) iniciada antes de un PATCH no puede aplicar la clave vieja después."""
+    from app.api import routes_config
+
+    await init_db(db_file)
+    app = create_app()
+    old_key, new_key = "gsk_OLDKEY1234567890ABC", "gsk_NEWKEY1234567890XYZ"
+    real_read = routes_config.get_provider_configs
+    read_started = asyncio.Event()
+    release_read = asyncio.Event()
+
+    async def slow_first_read(*args, **kwargs):
+        configs = await real_read(*args, **kwargs)
+        if not read_started.is_set():  # solo la primera lectura queda suspendida tras leer
+            read_started.set()
+            await release_read.wait()
+        return configs
+
+    async with await _client(app) as client:
+        await client.patch("/api/config/providers/groq", json={"api_key": old_key})
+        monkeypatch.setattr(routes_config, "get_provider_configs", slow_first_read)
+
+        listing = asyncio.create_task(client.get("/api/config/providers"))
+        await asyncio.wait_for(read_started.wait(), timeout=2)   # ya leyó la clave vieja
+        patch = asyncio.create_task(client.patch("/api/config/providers/groq", json={"api_key": new_key}))
+        await asyncio.sleep(0.05)
+        release_read.set()                                       # la lectura vieja se aplica ahora
+        assert (await listing).status_code == 200
+        assert (await patch).status_code == 200
+
+    live = {p.id: p.api_key for p in app.state.llm_service._providers}
+    assert live["groq"] == new_key
+    stored = {p.proveedor: p.api_key for p in await get_provider_configs(db_file)}
+    assert stored["groq"] == new_key
