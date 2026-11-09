@@ -11,7 +11,7 @@ import asyncio
 import time
 from dataclasses import dataclass, field, replace
 from difflib import SequenceMatcher
-from typing import Any, Awaitable, Callable, Dict, List, Optional
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Set
 
 import httpx
 
@@ -150,6 +150,13 @@ class LLMService:
         self._http_client: Optional[httpx.AsyncClient] = None
         self._clock = clock
         self._persist_pause: Optional[PersistPause] = None
+        # Un único bloqueo para (a) cada cambio de salud junto con su escritura en SQLite y (b) cada
+        # recarga desde SQLite (lectura + aplicación). Así una recarga nunca lee una pausa antigua
+        # y la aplica después de que «Probar» o un éxito la hayan quitado y guardado.
+        self._state_lock: Optional[asyncio.Lock] = None
+        # Proveedores cuya última escritura de salud falló: SQLite va por detrás de la memoria y
+        # una recarga no debe restaurar su pausa (la memoria manda hasta la próxima escritura buena).
+        self._unsynced: Set[str] = set()
         self.last_response: Optional[Dict[str, Any]] = None
 
     # ------------------------------------------------------------------ configuración
@@ -190,6 +197,22 @@ class LLMService:
             ))
         return result
 
+    def _lock(self) -> asyncio.Lock:
+        if self._state_lock is None:
+            self._state_lock = asyncio.Lock()
+        return self._state_lock
+
+    async def reload_saved_configs(self, loader: Callable[[], Awaitable[List[Any]]]) -> None:
+        """Lee la cola guardada y la aplica sin que ningún cambio de salud se cuele entre ambas.
+
+        Las transiciones de salud (fallo, éxito, «Probar») cambian la memoria y la guardan dentro
+        de este mismo bloqueo; por tanto, lo que la recarga lee de SQLite ya refleja la memoria.
+        """
+        async with self._lock():
+            configs = await loader()
+            if configs:
+                self.apply_saved_configs(configs, restore_pauses=True)
+
     def set_pause_persistence(self, persist: Optional[PersistPause]) -> None:
         """Función async que guarda las pausas en SQLite (None = solo en memoria)."""
         self._persist_pause = persist
@@ -214,6 +237,8 @@ class LLMService:
                 self._reset_for_new_config(provider.id)
         if restore_pauses:
             for c in configs:
+                if c.proveedor in self._unsynced:
+                    continue  # SQLite no recibió el último cambio: su pausa puede estar caducada
                 health = self._health.get(c.proveedor)
                 if health and c.pausa_hasta and c.pausa_hasta > health.paused_until:
                     health.paused_until = c.pausa_hasta
@@ -232,6 +257,7 @@ class LLMService:
         """Clave o modelo nuevos: salud limpia y nueva versión (invalida peticiones en curso)."""
         self._health[provider_id] = ProviderHealth()
         self._config_version[provider_id] += 1
+        self._unsynced.discard(provider_id)  # la fila se reescribió con la configuración nueva
 
     def config_version(self, provider_id: str) -> int:
         return self._config_version.get(provider_id, 0)
@@ -340,24 +366,29 @@ class LLMService:
             "hora": round(now, 1),
             "uso": purpose,
         }
-        if not self._is_current(provider, version):
-            # Respuesta de una clave/modelo ya sustituidos: no dice nada de la salud de la nueva
-            logger.info(f"IA {PROVIDERS[provider.id].nombre}: respuesta de una configuración anterior; su salud no se modifica.")
-            return
-        health = self._health[provider.id]
-        had_pause = bool(health.paused_until or health.pause_type)
-        health.consecutive_failures = 0
-        health.last_success_at = now
-        health.last_error = ""
-        health.paused_until = 0.0
-        health.pause_type = ""
-        health.pause_detail = ""
-        if had_pause:
-            await self._save_pause(provider, health)
+        async with self._lock():
+            if not self._is_current(provider, version):
+                # Respuesta de una clave/modelo ya sustituidos: no dice nada de la salud de la nueva
+                logger.info(f"IA {PROVIDERS[provider.id].nombre}: respuesta de una configuración anterior; su salud no se modifica.")
+                return
+            health = self._health[provider.id]
+            had_pause = bool(health.paused_until or health.pause_type)
+            health.consecutive_failures = 0
+            health.last_success_at = now
+            health.last_error = ""
+            health.paused_until = 0.0
+            health.pause_type = ""
+            health.pause_detail = ""
+            if had_pause or provider.id in self._unsynced:
+                await self._save_pause(provider, health)
 
     async def _record_failure(self, provider: ProviderSettings, error: lp.ProviderError, version: int) -> bool:
         """Pausa al proveedor. Devuelve False (sin tocar ni guardar nada) si el fallo es de una
         clave/modelo que ya se sustituyó mientras la petición estaba en vuelo."""
+        async with self._lock():
+            return await self._record_failure_locked(provider, error, version)
+
+    async def _record_failure_locked(self, provider: ProviderSettings, error: lp.ProviderError, version: int) -> bool:
         if not self._is_current(provider, version):
             logger.info(
                 f"IA {PROVIDERS[provider.id].nombre}: se descarta un fallo de la configuración anterior "
@@ -380,6 +411,7 @@ class LLMService:
         return True
 
     async def _save_pause(self, provider: ProviderSettings, health: ProviderHealth) -> None:
+        """Guarda la salud en SQLite. Exige tener `self._lock()` (cambio + escritura atómicos)."""
         if not self._persist_pause:
             return
         try:
@@ -388,7 +420,10 @@ class LLMService:
                 api_key=provider.api_key, modelo=provider.model,
             )
         except Exception as exc:
+            self._unsynced.add(provider.id)
             logger.debug(f"No se pudo guardar la pausa de {provider.id}: {exc}")
+        else:
+            self._unsynced.discard(provider.id)
 
     def clear_pause(self, provider_id: str) -> None:
         if provider_id in self._health:
@@ -505,10 +540,11 @@ class LLMService:
                 "tipo": kind,
                 "mensaje": f"{PAUSE_LABELS.get(kind, 'Error')}: {lp.sanitize(error.message, provider.api_key)}",
             }
-        health = self._health[provider.id]
-        if self._is_current(provider, version) and health.pause_type in CONFIG_PAUSE_TYPES:
-            self.clear_pause(provider.id)
-            await self._save_pause(provider, self._health[provider.id])
+        async with self._lock():
+            health = self._health[provider.id]
+            if self._is_current(provider, version) and health.pause_type in CONFIG_PAUSE_TYPES:
+                self.clear_pause(provider.id)
+                await self._save_pause(provider, self._health[provider.id])
         return {
             "ok": True,
             "tipo": "ok",

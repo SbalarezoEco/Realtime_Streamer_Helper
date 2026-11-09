@@ -274,7 +274,10 @@
                 await loadProviders(true);
                 return false;
             }
-            renderProviders(data, true);
+            // Clave guardada o quitada: su campo no se conserva al redibujar (si no, la clave
+            // pasaría al campo nuevo y seguiría recuperable con «👁»).
+            const keyChanged = Object.prototype.hasOwnProperty.call(payload, 'api_key') || payload.borrar_clave === true;
+            renderProviders(data, true, keyChanged ? id : null);
             if (successMessage) showToast(successMessage, 'success');
             refreshFuelMeter();
             return true;
@@ -372,6 +375,8 @@
                 showToast('Pega una clave antes de guardar', 'warning');
                 return;
             }
+            // patchProvider ya descarta la clave del campo redibujado; esto limpia este nodo por si
+            // quedara alguna referencia a él.
             const okSaved = await patchProvider(p.id, { api_key: key }, `Clave de ${p.nombre} guardada`);
             if (okSaved) keyInput.value = '';
         });
@@ -542,7 +547,9 @@
         }
     }
 
-    function renderProviders(data, force = false) {
+    // discardKeyFor: proveedor cuya clave se acaba de guardar o quitar; lo escrito en su campo se
+    // descarta en lugar de copiarse al campo nuevo.
+    function renderProviders(data, force = false, discardKeyFor = null) {
         if (!providerQueue || !data || !Array.isArray(data.proveedores)) return;
         providersSnapshot = data.proveedores;
         updateKeyBadge(data.proveedores);
@@ -554,6 +561,10 @@
 
         const typed = {};
         providerQueue.querySelectorAll('.provider-key-input').forEach(input => {
+            if (input.dataset.provider === discardKeyFor) {
+                input.value = '';
+                return;
+            }
             if (input.value) typed[input.dataset.provider] = input.value;
         });
 

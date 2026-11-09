@@ -92,20 +92,19 @@ class ProviderUpdateRequest(BaseModel):
 async def _reload_router_locked(request: Request) -> None:
     """Recarga la cola de IA en memoria desde SQLite. Exige tener `_provider_lock(request)`.
 
-    La lectura y la aplicación ocurren dentro del mismo bloqueo que las escrituras: así una
-    lectura lenta nunca puede aplicar una instantánea anterior encima de un cambio ya guardado
-    (lo que devolvería en memoria una clave sustituida, el orden viejo o pausas pasadas).
+    La lectura y la aplicación ocurren dentro del mismo bloqueo que las escrituras de
+    configuración (este) y que los cambios de salud con su persistencia (el del servicio, en
+    `reload_saved_configs`): así una lectura lenta nunca puede aplicar una instantánea anterior
+    encima de un cambio ya hecho (una clave sustituida, el orden viejo o una pausa ya quitada).
     """
     llm_service = getattr(request.app.state, "llm_service", None)
     if llm_service is None:
         return
     try:
-        configs = await get_provider_configs()
+        # Se busca el nombre en cada llamada para que las pruebas puedan interceptar la lectura
+        await llm_service.reload_saved_configs(lambda: get_provider_configs())
     except Exception as exc:
         logger.warning(f"No se pudo leer la cola de IA desde SQLite: {exc}")
-        return
-    if configs:
-        llm_service.apply_saved_configs(configs, restore_pauses=True)
 
 
 async def _sync_router(request: Request) -> None:
