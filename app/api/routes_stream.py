@@ -1,5 +1,6 @@
 """Stream, chat, audio and session control API routes."""
 
+import asyncio
 import time
 from typing import Optional
 from pydantic import BaseModel, Field
@@ -68,15 +69,32 @@ class SimulateAudioPayload(BaseModel):
 # Endpoints de Control de Chat de YouTube
 # ==============================================================================
 
+def stream_lifecycle_lock(app) -> asyncio.Lock:
+    """Candado único por aplicación para conectar/desconectar chat + espectadores.
+
+    Conectar y desconectar tocan dos servicios con awaits intermedios (p. ej. la difusión
+    WebSocket de `chat_service.stop()`). El candado interno del contador solo ordena sus
+    propias llamadas: sin este, una desconexión en curso podía terminar después de una
+    conexión nueva y detener el contador recién iniciado. Con él, cada transición
+    (chat + espectadores) se aplica completa antes de empezar la siguiente.
+    """
+    lock = getattr(app.state, "stream_lifecycle_lock", None)
+    if lock is None:
+        lock = asyncio.Lock()
+        app.state.stream_lifecycle_lock = lock
+    return lock
+
+
 @router.post("/chat/connect")
 async def connect_chat(payload: ConnectChatRequest, request: Request):
     """Conecta el asistente al chat en vivo del video de YouTube especificado."""
     chat_service: YouTubeChatService = request.app.state.chat_service
     try:
-        result = await chat_service.start(payload.url_or_id)
-        viewer_service = getattr(request.app.state, "viewer_service", None)
-        if viewer_service is not None and result.get("video_id"):
-            await viewer_service.start(result["video_id"])
+        async with stream_lifecycle_lock(request.app):
+            result = await chat_service.start(payload.url_or_id)
+            viewer_service = getattr(request.app.state, "viewer_service", None)
+            if viewer_service is not None and result.get("video_id"):
+                await viewer_service.start(result["video_id"])
         return result
     except ValueError as val_err:
         raise HTTPException(status_code=400, detail=str(val_err))
@@ -92,10 +110,11 @@ async def connect_chat(payload: ConnectChatRequest, request: Request):
 async def disconnect_chat(request: Request):
     """Desconecta el asistente del chat de YouTube."""
     chat_service: YouTubeChatService = request.app.state.chat_service
-    result = await chat_service.stop()
-    viewer_service = getattr(request.app.state, "viewer_service", None)
-    if viewer_service is not None:
-        await viewer_service.stop()
+    async with stream_lifecycle_lock(request.app):
+        result = await chat_service.stop()
+        viewer_service = getattr(request.app.state, "viewer_service", None)
+        if viewer_service is not None:
+            await viewer_service.stop()
     return result
 
 

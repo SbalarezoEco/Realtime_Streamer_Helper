@@ -1,5 +1,6 @@
 """FastAPI application entrypoint, lifespan and WebSockets management."""
 
+import asyncio
 from pathlib import Path
 from contextlib import asynccontextmanager
 from typing import AsyncGenerator
@@ -22,7 +23,7 @@ from app.services.trigger_service import TriggerService
 from app.services.post_stream_service import PostStreamService
 from app.services.viewer_service import ViewerCountService
 from app.api.websockets import ws_manager
-from app.api.routes_stream import router as stream_router
+from app.api.routes_stream import router as stream_router, stream_lifecycle_lock
 from app.api.routes_config import router as config_router
 
 
@@ -111,11 +112,14 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     if hasattr(app.state, "audio_service") and app.state.audio_service.is_running:
         await app.state.audio_service.stop()
 
-    if hasattr(app.state, "chat_service") and app.state.chat_service.is_running:
-        await app.state.chat_service.stop()
+    # Mismo candado que /chat/connect y /chat/disconnect: una conexión en curso no
+    # puede reactivar el chat o el contador después de este apagado.
+    async with stream_lifecycle_lock(app):
+        if hasattr(app.state, "chat_service") and app.state.chat_service.is_running:
+            await app.state.chat_service.stop()
 
-    if hasattr(app.state, "viewer_service") and app.state.viewer_service.is_running:
-        await app.state.viewer_service.stop()
+        if hasattr(app.state, "viewer_service") and app.state.viewer_service.is_running:
+            await app.state.viewer_service.stop()
 
     if hasattr(app.state, "llm_service"):
         await app.state.llm_service.aclose()
@@ -168,6 +172,8 @@ def create_app() -> FastAPI:
     )
     app.state.post_stream_service = PostStreamService(app.state.llm_service)
     app.state.viewer_service = ViewerCountService(app.state.manager)
+    # Serializa conectar/desconectar (chat + espectadores) como una sola transición
+    app.state.stream_lifecycle_lock = asyncio.Lock()
 
     # Middleware CORS: el panel y el widget usan el mismo origen y no lo necesitan. Solo se
     # aceptan orígenes locales para que una web externa no pueda cambiar o borrar claves.
