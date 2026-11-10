@@ -77,6 +77,12 @@ class ViewerCountService:
         self._fetch = fetcher or _default_fetch
         self.video_id: Optional[str] = None
         self._task: Optional[asyncio.Task] = None
+        # Serializa el ciclo completo inicio/parada: sin esto, dos `start()` concurrentes
+        # esperan la cancelación de la misma tarea y una de las nuevas queda huérfana.
+        self._lifecycle_lock = asyncio.Lock()
+        # Generación activa: cada inicio/parada la incrementa y las lecturas de una
+        # generación anterior se descartan (no tocan el estado ni se publican).
+        self._generation = 0
 
     @property
     def ws_manager(self):
@@ -91,30 +97,46 @@ class ViewerCountService:
 
     async def start(self, video_id: str) -> None:
         """Empieza a leer espectadores de este video (si era otro, se olvida el valor anterior)."""
-        if self.is_running and self.video_id == video_id:
-            return
-        await self.stop(reset=False)
-        if video_id != self.state.viewers_video_id:
-            self.state.reset_viewers()
-        self.video_id = video_id
-        self.state.set_viewers(video_id, None, "esperando", "Leyendo espectadores de YouTube...")
-        self._task = asyncio.create_task(self._loop(video_id))
+        async with self._lifecycle_lock:
+            if self.is_running and self.video_id == video_id:
+                return
+            await self._stop_locked()
+            if video_id != self.state.viewers_video_id:
+                self.state.reset_viewers()
+            self.video_id = video_id
+            self.state.set_viewers(video_id, None, "esperando", "Leyendo espectadores de YouTube...")
+            self._task = asyncio.create_task(self._loop(video_id, self._generation))
 
     async def stop(self, reset: bool = True) -> None:
-        if self._task and not self._task.done():
-            self._task.cancel()
+        async with self._lifecycle_lock:
+            await self._stop_locked()
+            if reset:
+                self.state.reset_viewers()
+                await self._broadcast()
+
+    async def _stop_locked(self) -> None:
+        """Invalida la generación activa y cancela su tarea. Requiere `_lifecycle_lock`."""
+        # Primero se invalida: aunque la tarea termine una lectura antes de cancelarse,
+        # su resultado ya pertenece a una generación vieja y se descarta.
+        self._generation += 1
+        self.video_id = None
+        task, self._task = self._task, None
+        if task and not task.done():
+            task.cancel()
             try:
-                await self._task
+                await task
             except asyncio.CancelledError:
                 pass
-        self._task = None
-        self.video_id = None
-        if reset:
-            self.state.reset_viewers()
-            await self._broadcast()
 
-    async def poll_once(self, video_id: str) -> Dict[str, Any]:
-        """Una lectura. Nunca lanza: los fallos quedan reflejados en el estado."""
+    async def poll_once(self, video_id: str, generation: Optional[int] = None) -> Dict[str, Any]:
+        """Una lectura. Nunca lanza: los fallos quedan reflejados en el estado.
+
+        `generation` la pasa el bucle; una lectura manual toma la generación vigente al
+        empezar. Si al terminar ya no es la activa (hubo inicio/parada) o el video activo
+        es otro, el resultado se descarta sin tocar el estado ni publicarlo.
+        """
+        if generation is None:
+            generation = self._generation
         try:
             data = await self._fetch(video_id)
             count, status, message = parse_viewer_payload(data)
@@ -123,18 +145,23 @@ class ViewerCountService:
         except Exception as exc:
             count, status = None, "error"
             message = f"No se pudo leer el contador de YouTube ({exc.__class__.__name__}). Se mantiene el último valor."
-        # Si mientras tanto cambió el video, esta lectura ya no aplica
-        if self.video_id not in (None, video_id):
+        if not self._is_current(video_id, generation):
             return self.state.get_viewers_summary()
         self.state.set_viewers(video_id, count, status, message)
         summary = self.state.get_viewers_summary()
         await self._broadcast(summary)
         return summary
 
-    async def _loop(self, video_id: str) -> None:
+    def _is_current(self, video_id: str, generation: int) -> bool:
+        if generation != self._generation:
+            return False
+        # Sin bucle activo (lectura manual) se acepta; con bucle, solo si es su video.
+        return self.video_id in (None, video_id)
+
+    async def _loop(self, video_id: str, generation: int) -> None:
         try:
-            while True:
-                await self.poll_once(video_id)
+            while self._generation == generation:
+                await self.poll_once(video_id, generation)
                 await asyncio.sleep(self.interval_seconds)
         except asyncio.CancelledError:
             pass
