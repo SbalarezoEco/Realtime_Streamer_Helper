@@ -157,6 +157,7 @@ const queue = {
 };
 const document = { activeElement: null };
 let providerQueue = queue, providersSnapshot = null, draggingItem = null, savingOrder = false;
+let wantedOrder = null, confirmedOrder = null, orderEpoch = 0, deferredProviders = null;
 function updateKeyBadge() {}
 function buildProviderItem(p) { return new FakeItem(new FakeInput(p.id, '')); }
 function showToast() {}

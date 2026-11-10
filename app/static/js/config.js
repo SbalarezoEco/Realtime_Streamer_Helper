@@ -68,7 +68,15 @@
     let providersSnapshot = [];
     let draggingItem = null;
     let orderBeforeDrag = null;
-    let savingOrder = false;
+    // Guardado del orden: un solo PUT a la vez; si el usuario reordena mientras tanto, solo se
+    // conserva el último orden pedido y se envía al terminar el actual (el servidor recibe los
+    // cambios en el mismo orden en que se hicieron).
+    let savingOrder = false;      // hay un guardado en curso o pendiente
+    let pendingOrder = null;      // último orden pedido que aún no se ha enviado
+    let wantedOrder = null;       // orden que el usuario ve mientras se guarda
+    let confirmedOrder = null;    // orden que confirmó el último guardado terminado
+    let orderEpoch = 0;           // sube cada vez que termina una tanda de guardados
+    let deferredProviders = null; // estado que llegó durante un arrastre; se pinta al soltar
 
     // Espectadores
     let lastViewers = null;
@@ -261,6 +269,7 @@
     }
 
     async function patchProvider(id, payload, successMessage) {
+        const epoch = orderEpoch;
         try {
             const res = await fetch(`/api/config/providers/${encodeURIComponent(id)}`, {
                 method: 'PATCH',
@@ -277,7 +286,7 @@
             // Clave guardada o quitada: su campo no se conserva al redibujar (si no, la clave
             // pasaría al campo nuevo y seguiría recuperable con «👁»).
             const keyChanged = Object.prototype.hasOwnProperty.call(payload, 'api_key') || payload.borrar_clave === true;
-            renderProviders(data, true, keyChanged ? id : null);
+            renderProviders(data, true, keyChanged ? id : null, epoch);
             if (successMessage) showToast(successMessage, 'success');
             refreshFuelMeter();
             return true;
@@ -388,11 +397,12 @@
         test.addEventListener('click', async () => {
             test.disabled = true;
             test.textContent = 'Probando...';
+            const epoch = orderEpoch;
             try {
                 const res = await fetch(`/api/config/providers/${encodeURIComponent(p.id)}/test`, { method: 'POST' });
                 const data = await res.json();
                 showToast(data.mensaje || (data.ok ? 'Clave correcta' : 'La prueba falló'), data.ok ? 'success' : 'error');
-                if (data.proveedores) renderProviders(data, true);
+                if (data.proveedores) renderProviders(data, true, null, epoch);
                 refreshFuelMeter();
             } catch (e) {
                 showToast('Error de red al probar la clave', 'error');
@@ -439,21 +449,14 @@
         li.addEventListener('dragstart', (ev) => {
             // No iniciar arrastre desde campos editables
             if (ev.target !== li) return;
-            draggingItem = li;
-            orderBeforeDrag = currentDomOrder();
+            startDrag(li);
             li.classList.add('dragging');
             ev.dataTransfer.effectAllowed = 'move';
             ev.dataTransfer.setData('text/plain', p.id);
         });
         li.addEventListener('dragend', () => {
             li.classList.remove('dragging');
-            const before = orderBeforeDrag;
-            draggingItem = null;
-            orderBeforeDrag = null;
-            const after = currentDomOrder();
-            if (before && before.join() !== after.join()) {
-                saveOrder(after);
-            }
+            finishDrag();
         });
         // Evitar que escribir en los campos arrastre la tarjeta
         [select, keyInput].forEach(input => {
@@ -461,6 +464,27 @@
             input.addEventListener('blur', () => { li.draggable = true; });
         });
         return li;
+    }
+
+    function startDrag(item) {
+        draggingItem = item;
+        orderBeforeDrag = currentDomOrder();
+    }
+
+    // Al soltar: si cambió el orden se guarda; si no, se pinta lo que llegó durante el arrastre.
+    function finishDrag() {
+        const before = orderBeforeDrag;
+        draggingItem = null;
+        orderBeforeDrag = null;
+        const after = currentDomOrder();
+        const deferred = deferredProviders;
+        deferredProviders = null;
+        if (before && before.join() !== after.join()) {
+            // La respuesta de este guardado traerá un estado más reciente que el aplazado
+            saveOrder(after);
+        } else if (deferred) {
+            renderProviders(deferred, true);
+        }
     }
 
     function currentDomOrder() {
@@ -521,55 +545,107 @@
         if (before.join() !== after.join()) saveOrder(after);
     }
 
-    async function saveOrder(order) {
+    function saveOrder(order) {
+        pendingOrder = order.slice();
+        wantedOrder = pendingOrder;
+        if (savingOrder) return;  // el bucle en curso enviará este orden al terminar el actual
         savingOrder = true;
-        try {
-            const res = await fetch('/api/config/providers/order', {
-                method: 'PUT',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ orden: order })
-            });
-            const data = await res.json();
-            if (!res.ok) {
-                showToast(data.detail || 'No se pudo guardar el orden', 'error');
-                await loadProviders(true);
-                return;
+        flushOrderSaves();
+    }
+
+    // Envía los órdenes de uno en uno. Las respuestas intermedias no se pintan (ya hay otro orden
+    // más nuevo en la pantalla); solo la del último guardado redibuja las tarjetas.
+    async function flushOrderSaves() {
+        let data = null;
+        let error = null;
+        while (pendingOrder) {
+            const order = pendingOrder;
+            pendingOrder = null;
+            try {
+                const res = await fetch('/api/config/providers/order', {
+                    method: 'PUT',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ orden: order })
+                });
+                const body = await res.json();
+                if (res.ok) {
+                    data = body;
+                    error = null;
+                } else {
+                    data = null;
+                    error = body.detail || 'No se pudo guardar el orden';
+                }
+            } catch (e) {
+                data = null;
+                error = 'Error de red: el orden no se guardó';
             }
+        }
+        // Sin await entre el bucle y aquí: ningún orden nuevo puede colarse sin enviarse.
+        savingOrder = false;
+        wantedOrder = null;
+        orderEpoch += 1;  // respuestas pedidas antes de este punto traen un orden caducado
+        if (data) {
+            confirmedOrder = data.proveedores.map(p => p.id);
             renderProviders(data, true);
             const names = data.proveedores.map(p => p.nombre).join(' → ');
             showToast(`Orden guardado: ${names}`, 'success');
             refreshFuelMeter();
-        } catch (e) {
-            showToast('Error de red: el orden no se guardó', 'error');
+        } else {
+            confirmedOrder = null;
+            showToast(error, 'error');
             await loadProviders(true);
-        } finally {
-            savingOrder = false;
         }
+    }
+
+    // Ordena la lista según `order` (ids); los que no aparezcan quedan al final en su orden.
+    function sortByOrder(list, order) {
+        const rank = new Map(order.map((id, idx) => [id, idx]));
+        return list
+            .map((p, idx) => [p, rank.has(p.id) ? rank.get(p.id) : order.length + idx])
+            .sort((a, b) => a[1] - b[1])
+            .map(([p]) => p);
     }
 
     // discardKeyFor: proveedor cuya clave se acaba de guardar o quitar; lo escrito en su campo se
     // descarta en lugar de copiarse al campo nuevo.
-    function renderProviders(data, force = false, discardKeyFor = null) {
+    // sentAtEpoch: valor de orderEpoch cuando se pidió esta respuesta. Si desde entonces terminó
+    // un guardado del orden, el orden que trae es anterior y se sustituye por el confirmado.
+    function renderProviders(data, force = false, discardKeyFor = null, sentAtEpoch = null) {
         if (!providerQueue || !data || !Array.isArray(data.proveedores)) return;
-        providersSnapshot = data.proveedores;
-        updateKeyBadge(data.proveedores);
 
-        // No redibujar mientras el usuario arrastra o escribe una clave
+        // La clave guardada o quitada se borra siempre de su campo, se redibuje o no la cola
+        if (discardKeyFor) {
+            providerQueue.querySelectorAll('.provider-key-input').forEach(input => {
+                if (input.dataset.provider === discardKeyFor) input.value = '';
+            });
+        }
+
+        // Una respuesta antigua no puede deshacer el orden que el usuario acaba de elegir
+        let proveedores = data.proveedores;
+        const staleOrder = sentAtEpoch !== null && sentAtEpoch < orderEpoch ? confirmedOrder : null;
+        const order = wantedOrder || staleOrder;
+        if (order) proveedores = sortByOrder(proveedores, order);
+
+        providersSnapshot = proveedores;
+        updateKeyBadge(proveedores);
+
+        // Durante un arrastre nunca se redibuja: lo forzado se aplaza hasta soltar la tarjeta
+        if (draggingItem) {
+            if (force) deferredProviders = { proveedores };
+            return;
+        }
+        // Tampoco las actualizaciones periódicas mientras se guarda el orden o se escribe una clave
         const active = document.activeElement;
         const typing = active && providerQueue.contains(active) && active.tagName !== 'BUTTON';
-        if (!force && (draggingItem || savingOrder || typing)) return;
+        if (!force && (savingOrder || typing)) return;
 
         const typed = {};
         providerQueue.querySelectorAll('.provider-key-input').forEach(input => {
-            if (input.dataset.provider === discardKeyFor) {
-                input.value = '';
-                return;
-            }
             if (input.value) typed[input.dataset.provider] = input.value;
         });
 
         providerQueue.innerHTML = '';
-        data.proveedores.forEach((p, idx) => {
+        proveedores.forEach((p, idx) => {
             const item = buildProviderItem(p, idx);
             providerQueue.appendChild(item);
             const input = item.querySelector('.provider-key-input');
@@ -578,10 +654,11 @@
     }
 
     async function loadProviders(force = false) {
+        const epoch = orderEpoch;
         try {
             const res = await fetch('/api/config/providers');
             if (!res.ok) return;
-            renderProviders(await res.json(), force);
+            renderProviders(await res.json(), force, null, epoch);
         } catch (e) {
             console.warn('No se pudo cargar la cola de proveedores:', e);
         }
