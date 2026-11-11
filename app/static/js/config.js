@@ -61,6 +61,20 @@
     const categorySelect = document.getElementById('category-select');
     const chimeCheckbox = document.getElementById('chime-checkbox');
     const btnSaveConfig = document.getElementById('btn-save-config');
+    const sessionConditionSelect = document.getElementById('session-condition-select');
+    const voiceDetectorSelect = document.getElementById('voice-detector-select');
+    const vadFallbackCheckbox = document.getElementById('vad-fallback-checkbox');
+    const whisperModelSelect = document.getElementById('whisper-model-select');
+    const voiceDetectorActive = document.getElementById('voice-detector-active');
+    const transcriptBox = document.getElementById('transcript-box');
+    const streamTitleInput = document.getElementById('stream-title-input');
+    const transcriptBufferInput = document.getElementById('transcript-buffer-input');
+    const chatContextInput = document.getElementById('chat-context-input');
+    const llmTemperatureInput = document.getElementById('llm-temperature-input');
+    const llmMaxTokensInput = document.getElementById('llm-max-tokens-input');
+    const singleProviderCheckbox = document.getElementById('single-provider-checkbox');
+    const sessionsList = document.getElementById('sessions-list');
+    const btnRefreshSessions = document.getElementById('btn-refresh-sessions');
 
     // Proveedores de IA
     const providerQueue = document.getElementById('provider-queue');
@@ -152,9 +166,9 @@
         if (!emission) return null;
         const ai = describeOrigin(emission);
         if (ai) return ai;
-        if (emission.fuente === 'sqlite_cache') return 'caché local';
-        if (emission.fuente === 'seed_bank_offline') return 'banco semilla';
-        return 'IA (búfer)';
+        if (emission.fuente === 'cache' || emission.fuente === 'sqlite_cache') return 'caché local';
+        if (emission.fuente === 'semilla' || emission.fuente === 'seed_bank_offline') return 'banco semilla';
+        return 'IA';
     }
 
     function renderLastSuggestion(emission) {
@@ -203,7 +217,7 @@
 
             if (fuelQuotaDetails) {
                 fuelQuotaDetails.textContent = `Intervalo mínimo: ${data.intervalo_minimo_entre_sugerencias_segundos}s | ` +
-                    `~${data.llamadas_ia_por_hora_estimadas} llamadas a la IA por hora (${data.sugerencias_por_llamada} sugerencias por llamada) | ` +
+                    `máx. ~${data.llamadas_ia_por_hora_estimadas} llamadas a la IA por hora (1 por sugerencia) | ` +
                     `${data.proveedores_disponibles} de ${data.proveedores_configurados} proveedores disponibles`;
             }
 
@@ -225,9 +239,7 @@
                 safeguardText.style.color = data.proveedor_activo ? '#38BDF8' : '#F59E0B';
             }
 
-            if (bufferBadge && data.buffer_counts) {
-                bufferBadge.textContent = `Búfer: ${data.buffer_counts.ancla_narrativa || 0} anclas / ${data.buffer_counts.rompehielos || 0} rompehielos`;
-            }
+            if (bufferBadge) bufferBadge.remove();
         } catch (e) {
             console.warn('Error al obtener datos del medidor de combustible:', e);
         }
@@ -789,7 +801,16 @@
                 updateThresholdMarker(cfg.umbral_ruido);
             }
 
-            if (languageSelect) languageSelect.value = cfg.idioma || 'es';
+            if (languageSelect) languageSelect.value = 'es';
+            if (voiceDetectorSelect) voiceDetectorSelect.value = cfg.detector_voz || 'silero';
+            if (vadFallbackCheckbox) vadFallbackCheckbox.checked = cfg.vad_respaldo_rms !== false;
+            if (whisperModelSelect) whisperModelSelect.value = cfg.whisper_modelo || 'base';
+            if (streamTitleInput) streamTitleInput.value = cfg.titulo_stream || '';
+            if (transcriptBufferInput) transcriptBufferInput.value = cfg.buffer_transcripcion_segundos || 150;
+            if (chatContextInput) chatContextInput.value = cfg.chat_contexto_n ?? 10;
+            if (llmTemperatureInput) llmTemperatureInput.value = cfg.llm_temperatura ?? 0.7;
+            if (llmMaxTokensInput) llmMaxTokensInput.value = cfg.llm_max_tokens || 300;
+            if (singleProviderCheckbox) singleProviderCheckbox.checked = cfg.llm_un_solo_proveedor !== false;
             if (categorySelect && cfg.categoria_stream) categorySelect.value = cfg.categoria_stream;
             if (chimeCheckbox) chimeCheckbox.checked = cfg.sonido_notificacion;
 
@@ -873,6 +894,10 @@
                 setChatConnectedState(true, data.video_id, st.sliding_window_size);
             }
             if (st.viewers) updateViewers(st.viewers);
+            if (st.chat_status) renderChatStatus(st.chat_status);
+            if (st.is_session_active && voiceDetectorActive && st.voice_detector) {
+                voiceDetectorActive.textContent = `Detector en uso: ${st.voice_detector} (condición ${st.session_condition})`;
+            }
             // Precargar mensajes históricos/demo en el chat si existen
             if (data.recent_messages && data.recent_messages.length > 0 && chatBox) {
                 chatBox.innerHTML = '';
@@ -909,7 +934,25 @@
 
         // 3. Mensajes de Chat de YouTube
         if (data.event === 'chat_message') {
-            appendChatMessage(data.author || data.autor, data.text || data.texto);
+            const author = (data.author || data.autor) + (data.es_creador ? ' (tú, no se usa)' : '');
+            appendChatMessage(author, data.text || data.texto);
+            return;
+        }
+
+        // 3a. Estado del chat: chat_ok / chat_caido / sin_chat
+        if (data.event === 'chat_status') {
+            renderChatStatus(data.estado || (data.connected ? 'chat_ok' : 'sin_chat'), data.message);
+            return;
+        }
+
+        // 3a-bis. Transcripción local reciente
+        if (data.event === 'transcripcion') {
+            appendTranscript(data.texto, data.tiempo_ms);
+            return;
+        }
+
+        // 3a-ter. El widget confirmó que la sugerencia ya es visible
+        if (data.event === 'sugerencia_visible') {
             return;
         }
 
@@ -929,13 +972,18 @@
         // 4. Cambios de Ciclo de Vida de Sesión
         if (data.event === 'session_started') {
             setSessionState(true, data.session_id);
-            showToast(`Sesión iniciada: ${data.session_id}`, 'success');
+            if (voiceDetectorActive && data.detector_voz) {
+                voiceDetectorActive.textContent = `Detector en uso: ${data.detector_voz}`;
+                voiceDetectorActive.style.color = data.detector_voz === 'silero' ? 'var(--success)' : '#F59E0B';
+            }
+            showToast(`Sesión ${data.condicion || ''} iniciada: ${data.session_id}`, 'success');
             return;
         }
 
         if (data.event === 'session_stopped') {
             setSessionState(false, null);
-            showToast('Sesión de streaming finalizada', 'info');
+            showToast('Sesión finalizada. Exportaciones guardadas en la carpeta exports/.', 'info');
+            loadSessions();
             return;
         }
 
@@ -954,13 +1002,133 @@
             return;
         }
 
-        // 6. Validación de 30s completada
-        if (data.event === 'sugerencia_evaluada' || data.event === 'validacion_resultado') {
-            const toastType = data.estado === 'Aceptada' ? 'success' : 'warning';
-            showToast(`Sugerencia #${data.sugerencia_id}: ${data.estado} (Score: ${data.score})`, toastType);
+        // 6. Correspondencia estimada (léxica) tras 30 s; no indica si la sugerencia se usó
+        if (data.event === 'correspondencia_estimada') {
+            showToast(`Sugerencia #${data.sugerencia_id}: correspondencia estimada ${data.score}`, 'info');
             return;
         }
     }
+
+    const CHAT_STATUS_LABELS = {
+        chat_ok: ['status-active', 'Chat OK'],
+        conectando: ['status-inactive', 'Conectando...'],
+        chat_caido: ['status-inactive', 'Chat caído (sigue sin chat)'],
+        sin_chat: ['status-inactive', 'Sin chat'],
+    };
+
+    function renderChatStatus(estado, message) {
+        if (!chatStatusPill) return;
+        const [cls, label] = CHAT_STATUS_LABELS[estado] || CHAT_STATUS_LABELS.sin_chat;
+        chatStatusPill.className = `status-pill ${cls}`;
+        chatStatusPill.innerHTML = `<span class="status-dot"></span> ${label}`;
+        chatStatusPill.title = message || '';
+        if (estado === 'chat_caido') chatStatusPill.style.color = '#F59E0B';
+        else chatStatusPill.style.color = '';
+    }
+
+    function appendTranscript(text, ms) {
+        if (!transcriptBox || !text) return;
+        if (transcriptBox.dataset.started !== '1') {
+            transcriptBox.innerHTML = '';
+            transcriptBox.dataset.started = '1';
+        }
+        const line = document.createElement('div');
+        line.className = 'chat-msg';
+        line.textContent = text;
+        if (ms !== undefined && ms !== null) line.title = `Transcrito en ${Math.round(ms)} ms`;
+        transcriptBox.appendChild(line);
+        while (transcriptBox.childElementCount > 30) transcriptBox.removeChild(transcriptBox.firstChild);
+        transcriptBox.scrollTop = transcriptBox.scrollHeight;
+    }
+
+    async function loadPrivacy() {
+        try {
+            const res = await fetch('/api/config/privacy');
+            if (!res.ok) return;
+            const data = await res.json();
+            const providerEl = document.getElementById('privacy-provider');
+            if (providerEl) {
+                providerEl.textContent = data.proveedor
+                    ? `Proveedor: ${data.proveedor} (${data.modelo})` : 'Proveedor: ninguno con clave (se usa respaldo local)';
+            }
+            const fill = (id, items) => {
+                const ul = document.getElementById(id);
+                if (!ul) return;
+                ul.innerHTML = '';
+                (items || []).forEach(t => {
+                    const li = document.createElement('li');
+                    li.textContent = t;
+                    ul.appendChild(li);
+                });
+            };
+            fill('privacy-sent', data.se_envia);
+            fill('privacy-never', data.nunca_se_envia);
+            const rec = document.getElementById('privacy-recommendation');
+            if (rec) rec.textContent = data.recomendacion || '';
+        } catch (e) {
+            console.warn('No se pudo cargar la información de privacidad:', e);
+        }
+    }
+
+    function formatEpoch(ts) {
+        if (!ts) return '—';
+        return new Date(ts * 1000).toLocaleString();
+    }
+
+    async function loadSessions() {
+        if (!sessionsList) return;
+        try {
+            const res = await fetch('/api/stream/sessions');
+            if (!res.ok) return;
+            const data = await res.json();
+            const sessions = data.sesiones || [];
+            sessionsList.innerHTML = '';
+            if (!sessions.length) {
+                sessionsList.textContent = 'Todavía no hay sesiones registradas.';
+                return;
+            }
+            sessions.forEach(sess => {
+                const row = document.createElement('div');
+                row.style.cssText = 'display:flex; gap:8px; align-items:center; flex-wrap:wrap; padding:6px 0; border-bottom:1px solid rgba(148,163,184,0.15);';
+                const info = document.createElement('span');
+                const dur = sess.duracion_s ? `${Math.round(sess.duracion_s / 60)} min` : 'en curso';
+                info.textContent = `${sess.sesion_id} · condición ${sess.condicion} · ${formatEpoch(sess.inicio)} · ${dur} · ` +
+                    `detector ${sess.detector_voz || '—'} · chat ${sess.chat_estado || '—'}`;
+                info.style.flex = '1';
+                row.appendChild(info);
+                const link = (label, href) => {
+                    const a = document.createElement('a');
+                    a.className = 'btn btn-secondary';
+                    a.style.cssText = 'padding:2px 8px; font-size:0.78rem;';
+                    a.textContent = label;
+                    a.href = href;
+                    a.target = '_blank';
+                    row.appendChild(a);
+                };
+                const sid = encodeURIComponent(sess.sesion_id);
+                link('JSON', `/api/stream/session/${sid}/report`);
+                link('CSV', `/api/stream/session/${sid}/export.csv`);
+                if (sess.condicion === 'B') link('CSV revisión', `/api/stream/session/${sid}/review.csv`);
+                const del = document.createElement('button');
+                del.className = 'btn btn-secondary';
+                del.style.cssText = 'padding:2px 8px; font-size:0.78rem; color:#F87171;';
+                del.textContent = 'Borrar datos';
+                del.addEventListener('click', async () => {
+                    if (!confirm(`¿Borrar todos los datos de ${sess.sesion_id}? No se puede deshacer.`)) return;
+                    const r = await fetch(`/api/stream/session/${sid}`, { method: 'DELETE' });
+                    const body = await r.json().catch(() => ({}));
+                    showToast(r.ok ? 'Datos de la sesión borrados' : (body.detail || 'No se pudo borrar'), r.ok ? 'success' : 'warning');
+                    loadSessions();
+                });
+                row.appendChild(del);
+                sessionsList.appendChild(row);
+            });
+        } catch (e) {
+            sessionsList.textContent = 'No se pudieron cargar las sesiones.';
+        }
+    }
+
+    if (btnRefreshSessions) btnRefreshSessions.addEventListener('click', loadSessions);
 
     /**
      * Agrega mensaje al cuadro de chat en vivo con scroll automático
@@ -1040,8 +1208,13 @@
     if (btnToggleSession) {
         btnToggleSession.addEventListener('click', async () => {
             const endpoint = isSessionActive ? '/api/stream/session/stop' : '/api/stream/session/start';
+            const options = { method: 'POST' };
+            if (!isSessionActive) {
+                options.headers = { 'Content-Type': 'application/json' };
+                options.body = JSON.stringify({ condicion: sessionConditionSelect ? sessionConditionSelect.value : 'B' });
+            }
             try {
-                const res = await fetch(endpoint, { method: 'POST' });
+                const res = await fetch(endpoint, options);
                 const data = await res.json();
                 if (data.success) {
                     setSessionState(!isSessionActive, data.session_id);
@@ -1064,7 +1237,7 @@
                 if (data.success) {
                     showToast('¡Sugerencia enviada a OBS Studio!', 'success');
                 } else {
-                    showToast(data.message || 'No se pudo generar la sugerencia', 'warning');
+                    showToast(data.detail || data.message || 'No se pudo generar la sugerencia', 'warning');
                 }
             } catch (e) {
                 showToast('Error al disparar sugerencia manual', 'error');
@@ -1157,15 +1330,28 @@
     // Guardar Configuración de Inactividad & Audio
     if (btnSaveConfig) {
         btnSaveConfig.addEventListener('click', async () => {
+            const num = (el, fallback, parse = parseInt) => {
+                if (!el) return fallback;
+                const v = parse(el.value, 10);
+                return Number.isNaN(v) ? fallback : v;
+            };
             const payload = {
-                tiempo_inactividad_chat: parseInt(chatInactiveSlider.value, 10),
                 tiempo_inactividad_voz: parseInt(voiceInactiveSlider.value, 10),
                 cooldown_segundos: parseInt(cooldownSlider.value, 10),
                 umbral_ruido: parseFloat(noiseSlider.value),
                 audio_device_id: audioDeviceSelect.value || null,
-                idioma: languageSelect.value,
+                idioma: 'es',
                 categoria_stream: categorySelect ? categorySelect.value : 'gaming_general',
-                sonido_notificacion: chimeCheckbox.checked
+                sonido_notificacion: chimeCheckbox.checked,
+                titulo_stream: streamTitleInput ? streamTitleInput.value.trim() : '',
+                detector_voz: voiceDetectorSelect ? voiceDetectorSelect.value : 'silero',
+                vad_respaldo_rms: vadFallbackCheckbox ? vadFallbackCheckbox.checked : true,
+                whisper_modelo: whisperModelSelect ? whisperModelSelect.value : 'base',
+                buffer_transcripcion_segundos: num(transcriptBufferInput, 150),
+                chat_contexto_n: num(chatContextInput, 10),
+                llm_temperatura: num(llmTemperatureInput, 0.7, parseFloat),
+                llm_max_tokens: num(llmMaxTokensInput, 300),
+                llm_un_solo_proveedor: singleProviderCheckbox ? singleProviderCheckbox.checked : true
             };
 
             try {
@@ -1404,6 +1590,8 @@
     // Inicialización al cargar la página
     window.addEventListener('DOMContentLoaded', () => {
         loadConfiguration();
+        loadPrivacy();
+        loadSessions();
         connectWebSocket();
         // Refresco periódico de pausas y del proveedor activo
         setInterval(() => { loadProviders(); refreshFuelMeter(); }, 20000);

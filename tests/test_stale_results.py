@@ -1,9 +1,7 @@
 """Resultados obsoletos: nada que llegue tarde debe pisar el estado actual.
 
 - Un fallo de la clave anterior no pausa la clave recién guardada (ni en memoria ni en SQLite).
-- Un lote pedido antes de cambiar categoría o idioma se descarta al llegar.
 - Directo terminado u oculto ponen el contador a 0; un error de red conserva el último valor.
-- El panel separa el origen de la última sugerencia mostrada y el del último lote generado.
 """
 
 import asyncio
@@ -130,75 +128,6 @@ async def test_current_key_failure_still_pauses():
 
 
 # --------------------------------------------------------------------------- 2. lotes en curso
-def _trigger(state, llm, db_file, wait=0.1):
-    return TriggerService(
-        state_manager=state, llm_service=llm, validator_service=MagicMock(spec=ValidatorService),
-        ws_manager=AsyncMock(), db_path=db_file, ai_wait_seconds=wait,
-    )
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("change", [("gaming_story", None), (None, "en")])
-async def test_batch_requested_before_context_change_is_discarded(tmp_path, change):
-    db_file = str(tmp_path / "ctx.db")
-    await init_db(db_file)
-    release = asyncio.Event()
-
-    async def slow_groq(request):
-        await release.wait()
-        return ok("groq")
-
-    llm = make_router(["groq"], fake=FakeProviders({"groq": slow_groq}))
-    state = AppStateManager()
-    state.set_suggestion_context("gaming_general", "es")
-    trigger = _trigger(state, llm, db_file)
-    old_refill = trigger.ensure_refill()
-
-    category, language = change
-    assert state.set_suggestion_context(category, language)   # el usuario cambia categoría o idioma
-    new_refill = trigger.ensure_refill()
-    assert new_refill is not old_refill                        # se pide otro lote con el contexto nuevo
-
-    release.set()
-    assert await asyncio.wait_for(old_refill, timeout=2) is False   # el viejo se descarta
-    assert await asyncio.wait_for(new_refill, timeout=2) is True
-    # Solo queda en el búfer el lote nuevo (el falso devuelve los mismos textos: 2 + 2)
-    assert state.get_buffer_counts() == {"ancla_narrativa": 2, "rompehielos": 2}
-    await trigger.stop()
-
-
-@pytest.mark.asyncio
-async def test_config_change_discards_pending_batch_via_api(db_file):
-    """Recorrido por la API: el lote pendiente no llega a OBS ni a la caché tras cambiar el idioma."""
-    await init_db(db_file)
-    app = create_app()
-    release = asyncio.Event()
-
-    async def slow_groq(request):
-        await release.wait()
-        return ok("groq")
-
-    llm = make_router(["groq"], fake=FakeProviders({"groq": slow_groq}))
-    state = app.state.manager
-    state.set_suggestion_context("gaming_general", "es")
-    trigger = _trigger(state, llm, db_file)
-    pending = trigger.ensure_refill()
-
-    async with _client(app) as client:
-        res = await client.put("/api/config", json={"idioma": "en"})
-        assert res.status_code == 200
-    assert state.suggestion_language == "en"
-
-    release.set()
-    assert await asyncio.wait_for(pending, timeout=2) is False
-    assert state.get_buffer_counts() == {"ancla_narrativa": 0, "rompehielos": 0}
-    async with get_db_connection(db_file) as db:
-        async with db.execute("SELECT COUNT(*) FROM Sugerencias_Cache_Local WHERE fuente LIKE 'groq%';") as cur:
-            assert (await cur.fetchone())[0] == 0
-    await trigger.stop()
-
-
-# --------------------------------------------------------------------------- 3. espectadores
 @pytest.mark.asyncio
 @pytest.mark.parametrize("payload, status", [
     ({"actions": [{"updateViewershipAction": {"viewCount": {"videoViewCountRenderer": {"isLive": False}}}}]},
@@ -252,26 +181,3 @@ async def test_transient_error_keeps_last_viewers():
 
 
 # --------------------------------------------------------------------------- 4. emisión vs generación
-@pytest.mark.asyncio
-async def test_fuel_meter_separates_last_emitted_from_last_generated(db_file):
-    await init_db(db_file)
-    app = create_app()
-    llm = make_router(["groq"], fake=FakeProviders())
-    app.state.llm_service = llm
-    state = app.state.manager
-    await state.start_session("s_origen")
-
-    batch = await llm.generate_suggestion_batch()        # la IA genera un lote (Groq)...
-    assert batch["proveedor"] == "groq"
-    llm._providers[0].enabled = False                    # ...y luego se apaga: lo siguiente sale de local
-    trigger = _trigger(state, llm, db_file)
-    event = await trigger.fire_trigger()
-    assert event["proveedor"] is None and event["fuente"] in ("sqlite_cache", "seed_bank_offline")
-
-    async with _client(app) as client:
-        data = (await client.get("/api/config/fuel-meter")).json()
-    assert data["ultima_sugerencia"]["fuente"] == event["fuente"]
-    assert data["ultima_sugerencia"]["proveedor"] is None
-    assert data["ultima_generacion"]["proveedor"] == "groq"
-    assert data["ultima_generacion"]["uso"] == "sugerencias"
-    await trigger.stop()

@@ -1,4 +1,9 @@
-"""Microphone audio capture service with lightweight RMS/VAD energy calculation."""
+"""Captura del micrófono en memoria.
+
+El audio crudo NUNCA se escribe en disco: vive en un búfer circular en RAM y en una cola de
+bloques nuevos que consume `SpeechPipeline` (VAD Silero + transcripción local). Con el detector
+"rms" (respaldo) la voz se decide aquí mismo por energía; con "silero" la decide el pipeline.
+"""
 
 import time
 import asyncio
@@ -57,7 +62,7 @@ def get_input_devices() -> List[Dict[str, Any]]:
 
 
 class AudioService:
-    """Servicio de captura de audio en streaming con VAD por energía RMS."""
+    """Servicio de captura de audio en streaming (solo memoria)."""
 
     def __init__(
         self,
@@ -72,6 +77,10 @@ class AudioService:
         self.buffer_duration_seconds = buffer_duration_seconds
         self.noise_threshold: float = 0.015
         self.device_id: Optional[int] = None
+        # "silero": la voz la decide SpeechPipeline. "rms": la decide este callback por energía.
+        self.voice_detector: str = "silero"
+        # Bloques nuevos aún no procesados por el pipeline (máx. ~10 s si nadie los consume)
+        self._new_blocks: deque = deque(maxlen=100)
 
         self._stream: Optional[Any] = None
         self._running: bool = False
@@ -109,19 +118,17 @@ class AudioService:
         # Calcular energía RMS (Root Mean Square)
         # RMS = sqrt(mean(x^2))
         energy = float(np.sqrt(np.mean(channel_data**2))) if len(channel_data) > 0 else 0.0
+        # Solo indicativo para el VU-meter; con Silero la decisión de voz la toma el pipeline
         is_speech = energy >= self.noise_threshold
 
-        # Guardar muestras en el buffer de voz
+        # Guardar muestras en memoria (búfer circular + cola para el pipeline)
         self._audio_buffer.extend(channel_data.tolist())
+        self._new_blocks.append((time.time(), np.array(channel_data, dtype=np.float32, copy=True)))
 
         # Actualizar estado de la aplicación
         self.state.current_audio_rms = energy
-        if is_speech:
-            self.state.last_voice_timestamp = time.monotonic()
-            if self.state.consecutive_ignored_suggestions > 0:
-                self.state.consecutive_ignored_suggestions = max(
-                    0, self.state.consecutive_ignored_suggestions - 1
-                )
+        if is_speech and self.voice_detector == "rms":
+            self.state.mark_voice()
 
         # Emitir telemetría para el VU-meter del dashboard (~10 Hz para no saturar WebSockets)
         now = time.monotonic()
@@ -247,6 +254,17 @@ class AudioService:
 
         return data
 
+    def drain_new_audio(self) -> List[tuple]:
+        """Entrega (y vacía) los bloques capturados desde la última llamada: [(epoch_fin, muestras)]."""
+        blocks = []
+        while self._new_blocks:
+            try:
+                blocks.append(self._new_blocks.popleft())
+            except IndexError:
+                break
+        return blocks
+
     def clear_buffer(self) -> None:
         """Limpia el buffer de audio acumulado."""
         self._audio_buffer.clear()
+        self._new_blocks.clear()

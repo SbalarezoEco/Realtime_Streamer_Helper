@@ -27,11 +27,18 @@
                 <span class="status-dot"></span> Conectando...
             </div>
 
+            <!-- Condición del piloto: A = sin asistencia (solo registro), B = con sugerencias -->
+            <select id="session-condition-select" class="form-control" style="width: auto;"
+                    title="A: sin asistencia (solo se registran silencios y chat). B: con sugerencias.">
+                <option value="B">Condición B · con sugerencias</option>
+                <option value="A">Condición A · sin asistencia</option>
+            </select>
+
             <!-- Botones de Control Principal -->
             <button id="btn-toggle-session" class="btn btn-success">
                 ▶ Iniciar Sesión
             </button>
-            <button id="btn-manual-trigger" class="btn btn-warning" title="Fuerza una sugerencia de interacción hacia OBS">
+            <button id="btn-manual-trigger" class="btn btn-warning" title="Pide una sugerencia ahora (solo en condición B)">
                 ⚡ Disparar Sugerencia Ahora
             </button>
             <button id="btn-copy-widget-url" class="btn btn-secondary" title="Copiar URL para OBS Browser Source">
@@ -62,7 +69,7 @@
                     <div style="text-align: right;">
                         <div class="fuel-label">ÚLTIMA SUGERENCIA MOSTRADA EN OBS</div>
                         <div id="last-suggestion-origin" style="font-weight: 700; color: #10B981;">Todavía ninguna</div>
-                        <div class="fuel-label" style="margin-top: 6px;">ÚLTIMO LOTE O INFORME GENERADO POR</div>
+                        <div class="fuel-label" style="margin-top: 6px;">ÚLTIMA RESPUESTA DE LA IA (SUGERENCIA O INFORME)</div>
                         <div id="last-generation-origin" style="font-weight: 600; color: #94A3B8;">Todavía ninguno</div>
                     </div>
                 </div>
@@ -77,7 +84,7 @@
                 <ul id="fuel-paused-list" class="paused-list"></ul>
                 <div id="fuel-safeguard-badge" style="margin-top: 10px; font-size: 0.85rem; color: #38BDF8; font-weight: 600; display: flex; align-items: center; gap: 6px;">
                     🛡️ Salvaguarda: <span id="safeguard-status-text" style="color: #F8FAFC;">Iniciando sistema...</span>
-                    <span id="buffer-count-badge" class="badge" style="background: rgba(56, 189, 248, 0.2); color: #38BDF8; margin-left: auto;">Búfer: 0 anclas / 0 rompehielos</span>
+                    <span class="badge" style="background: rgba(56, 189, 248, 0.2); color: #38BDF8; margin-left: auto;">Respaldo si falla la API: caché → banco semilla</span>
                 </div>
             </div>
         </section>
@@ -96,7 +103,6 @@
                     URL o ID de la Transmisión
                     <span class="viewer-box">
                         <span id="viewer-count-badge" style="color: var(--secondary);">👥 Conecta un directo</span>
-                        <span id="audience-mode-pill" class="mode-pill mode-solo" title="Con 0 o 1 espectadores se sugieren anclas narrativas; con 2 o más, rompehielos">Modo solo</span>
                     </span>
                 </label>
                 <div class="input-with-button">
@@ -105,13 +111,14 @@
                     <button id="btn-disconnect-chat" class="btn btn-secondary" disabled>Desconectar</button>
                 </div>
                 <small id="viewer-freshness" class="viewer-freshness">
-                    Chat y espectadores se leen sin clave ni cuota de la API de YouTube.
+                    El chat es opcional: si está vacío o caído, las sugerencias siguen funcionando con lo que dices.
+                    Se lee con pytchat (sin clave). Los autores se guardan con seudónimo y tus propios mensajes no se usan.
                 </small>
             </div>
 
             <!-- Ventana de Chat en Vivo -->
             <div class="form-group">
-                <label class="form-label">Chat en Vivo (Ventana Deslizante)</label>
+                <label class="form-label">Chat en vivo (solo contexto; nada se publica en el chat)</label>
                 <div id="chat-window" class="chat-window">
                     <div style="color: var(--text-muted); font-style: italic; text-align: center; margin-top: 20px;">
                         Los mensajes del chat en directo aparecerán aquí...
@@ -136,9 +143,33 @@
                 </select>
             </div>
 
+            <div style="display: flex; gap: 12px; flex-wrap: wrap;">
+                <div class="form-group" style="flex: 1; min-width: 180px;">
+                    <label class="form-label" for="voice-detector-select">Detector de voz</label>
+                    <select id="voice-detector-select" class="form-control">
+                        <option value="silero">Silero VAD (detecta voz, no volumen)</option>
+                        <option value="rms">RMS (volumen; solo respaldo)</option>
+                    </select>
+                </div>
+                <div class="form-group" style="flex: 1; min-width: 180px;">
+                    <label class="form-label" for="whisper-model-select">Modelo de transcripción local</label>
+                    <select id="whisper-model-select" class="form-control">
+                        <option value="base">faster-whisper base (int8, CPU)</option>
+                        <option value="small">faster-whisper small (int8, CPU)</option>
+                    </select>
+                </div>
+            </div>
+            <div style="display: flex; align-items: center; gap: 8px; margin-bottom: 12px;">
+                <input type="checkbox" id="vad-fallback-checkbox" checked style="width: 18px; height: 18px;">
+                <label for="vad-fallback-checkbox" style="font-size: 0.85rem;">Si Silero no carga, usar RMS como respaldo (queda registrado)</label>
+            </div>
+            <small id="voice-detector-active" style="display: block; color: var(--text-muted); font-size: 0.8rem; margin-bottom: 10px;">
+                Detector en uso: se fija al iniciar la sesión.
+            </small>
+
             <div class="form-group slider-group">
                 <div class="form-label">
-                    <span>Umbral de Ruido (VAD RMS)</span>
+                    <span>Umbral RMS (solo con el detector RMS)</span>
                     <span id="noise-threshold-val" style="color: var(--primary);">0.015</span>
                 </div>
                 <input type="range" id="noise-threshold-slider" min="0.002" max="0.080" step="0.001" value="0.015">
@@ -160,28 +191,30 @@
                     <div id="vu-marker" class="vu-threshold-marker" style="left: 15%;"></div>
                 </div>
                 <small style="color: var(--text-muted); font-size: 0.75rem;">
-                    La línea blanca indica tu umbral. Cuando la barra verde la cruza, se detecta que estás hablando.
+                    El medidor muestra volumen. Con Silero, la voz se decide por el modelo, no por esta línea.
                 </small>
+            </div>
+
+            <div class="form-group" style="margin-top: 12px;">
+                <label class="form-label">Transcripción reciente (local, solo texto)</label>
+                <div id="transcript-box" class="chat-window" style="max-height: 120px;">
+                    <div style="color: var(--text-muted); font-style: italic;">Aparecerá aquí mientras hablas durante la sesión.</div>
+                </div>
             </div>
         </section>
 
         <!-- Card: Gatillo de Inactividad Dual -->
         <section class="card">
             <div class="card-header-line">
-                <h2 class="card-title">⏱️ Gatillo de Inactividad Dual</h2>
+                <h2 class="card-title">⏱️ Gatillo por silencio de voz</h2>
             </div>
+            <small style="display: block; color: var(--text-muted); font-size: 0.8rem; margin-bottom: 10px;">
+                Se activa cuando llevas en silencio de voz el umbral indicado. El chat no es condición: solo se usa como contexto.
+            </small>
 
             <div class="form-group slider-group">
                 <div class="form-label">
-                    <span>Inactividad del Chat</span>
-                    <span id="chat-inactivity-val" style="color: var(--secondary);">45s</span>
-                </div>
-                <input type="range" id="chat-inactivity-slider" min="10" max="180" step="5" value="45">
-            </div>
-
-            <div class="form-group slider-group">
-                <div class="form-label">
-                    <span>Silencio del Streamer</span>
+                    <span>Umbral de silencio de voz</span>
                     <span id="voice-inactivity-val" style="color: var(--secondary);">15s</span>
                 </div>
                 <input type="range" id="voice-inactivity-slider" min="5" max="60" step="1" value="15">
@@ -208,12 +241,42 @@
                 </div>
             </div>
 
+            <div class="form-group">
+                <label class="form-label" for="stream-title-input">Título del stream</label>
+                <input type="text" id="stream-title-input" class="form-control" maxlength="200" placeholder="Ej.: Primera vez en Elden Ring">
+            </div>
+
+            <div style="display: flex; gap: 12px;">
+                <div class="form-group" style="flex: 1;">
+                    <label class="form-label" for="transcript-buffer-input">Transcripción como contexto (s)</label>
+                    <input type="number" id="transcript-buffer-input" class="form-control" min="30" max="900" step="10" value="150">
+                </div>
+                <div class="form-group" style="flex: 1;">
+                    <label class="form-label" for="chat-context-input">Mensajes del chat (N)</label>
+                    <input type="number" id="chat-context-input" class="form-control" min="0" max="50" step="1" value="10">
+                </div>
+            </div>
+
+            <div style="display: flex; gap: 12px;">
+                <div class="form-group" style="flex: 1;">
+                    <label class="form-label" for="llm-temperature-input">Temperatura</label>
+                    <input type="number" id="llm-temperature-input" class="form-control" min="0" max="2" step="0.1" value="0.7">
+                </div>
+                <div class="form-group" style="flex: 1;">
+                    <label class="form-label" for="llm-max-tokens-input">Máx. tokens</label>
+                    <input type="number" id="llm-max-tokens-input" class="form-control" min="32" max="4096" step="10" value="300">
+                </div>
+            </div>
+            <div style="display: flex; align-items: center; gap: 8px; margin-bottom: 12px;">
+                <input type="checkbox" id="single-provider-checkbox" checked style="width: 18px; height: 18px;">
+                <label for="single-provider-checkbox" style="font-size: 0.85rem;">Un solo proveedor y modelo (piloto): el primero de la lista</label>
+            </div>
+
             <div style="display: flex; gap: 16px; align-items: center; justify-content: space-between;">
                 <div class="form-group" style="flex: 1;">
-                    <label class="form-label" for="language-select">Idioma de Sugerencias</label>
-                    <select id="language-select" class="form-control">
-                        <option value="es">Español</option>
-                        <option value="en">Inglés</option>
+                    <label class="form-label" for="language-select">Idioma</label>
+                    <select id="language-select" class="form-control" disabled>
+                        <option value="es">Español (fijo)</option>
                     </select>
                 </div>
 
@@ -293,6 +356,33 @@
             </div>
         </section>
 
+        <!-- Card: Privacidad -->
+        <section class="card">
+            <div class="card-header-line">
+                <h2 class="card-title">🔒 Privacidad: qué se envía al proveedor</h2>
+            </div>
+            <div id="privacy-provider" style="font-size: 0.85rem; color: var(--text-muted); margin-bottom: 6px;">Proveedor: —</div>
+            <div class="form-label">Se envía en cada sugerencia:</div>
+            <ul id="privacy-sent" style="font-size: 0.85rem; margin: 4px 0 10px 18px;"></ul>
+            <div class="form-label">No sale nunca de tu PC:</div>
+            <ul id="privacy-never" style="font-size: 0.85rem; margin: 4px 0 10px 18px;"></ul>
+            <small id="privacy-recommendation" style="color: #F59E0B; font-size: 0.8rem;"></small>
+        </section>
+
+        <!-- Card: Sesiones del piloto -->
+        <section class="card" style="grid-column: 1 / -1;">
+            <div class="card-header-line">
+                <h2 class="card-title">🧾 Sesiones del piloto (A/B)</h2>
+                <button id="btn-refresh-sessions" class="btn btn-secondary" style="padding: 4px 10px; font-size: 0.8rem;">🔄 Recargar</button>
+            </div>
+            <p style="color: var(--text-muted); font-size: 0.85rem;">
+                Al detener una sesión se guardan en <code>exports/</code> un JSON y un CSV con todo lo registrado.
+                En las sesiones B, el <strong>CSV de revisión</strong> tiene columnas vacías para marcar utilidad (1-5) y uso
+                (usada / adaptada / no usada). «Borrar datos» elimina la sesión de la base local y sus exportaciones.
+            </p>
+            <div id="sessions-list" style="font-size: 0.85rem;">Cargando sesiones...</div>
+        </section>
+
         <!-- Card: Resumen y Análisis Post-Stream -->
         <section class="card" style="grid-column: 1 / -1;">
             <div class="card-header-line">
@@ -302,7 +392,7 @@
                 </button>
             </div>
             <p style="color: var(--text-muted); font-size: 0.88rem; line-height: 1.5;">
-                Al terminar tu directo, presiona <strong>Analizar Sesión Post-Stream</strong> para que la IA (en el mismo orden de respaldo) extraiga toda la información de la sesión desde SQLite (mensajes, espectadores, tasa de aceptación de sugerencias) y genere un informe ejecutivo con insights de retención y consejos para tu próxima transmisión.
+                Al terminar tu directo, presiona <strong>Analizar Sesión Post-Stream</strong> para generar un informe con el mismo proveedor del piloto (o uno local si no hay IA). Incluye la <strong>Correspondencia estimada</strong>: una comparación léxica entre cada sugerencia y lo que dijiste después; no indica si la usaste (eso se marca en el CSV de revisión).
             </p>
         </section>
 

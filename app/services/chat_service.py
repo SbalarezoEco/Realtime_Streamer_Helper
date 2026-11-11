@@ -1,4 +1,10 @@
-"""YouTube Live Chat interception service using pytchat with non-blocking async loops."""
+"""Lectura del chat de YouTube Live con pytchat (biblioteca no oficial, sin cuota de API).
+
+El chat es contexto COMPLEMENTARIO: el sistema funciona igual si está vacío o caído. El estado
+(`chat_ok` / `chat_caido` / `sin_chat`) se muestra en el panel y se guarda en la sesión.
+Los autores se guardan con seudónimo (HMAC con sal local) y los mensajes del propio creador
+(`isChatOwner`) se excluyen del contexto y del registro.
+"""
 
 import re
 import asyncio
@@ -7,7 +13,13 @@ import pytchat
 
 from app.core.logging_config import logger
 from app.core.state import AppStateManager
-from app.db.crud import save_chat_message
+from app.core.privacy import pseudonymize
+from app.db.crud import get_user_config, save_chat_message, update_session
+
+CHAT_OK = "chat_ok"
+CHAT_CAIDO = "chat_caido"
+SIN_CHAT = "sin_chat"
+CONECTANDO = "conectando"
 
 
 def extract_video_id(url_or_id: str) -> str:
@@ -58,6 +70,62 @@ class YouTubeChatService:
         self._task: Optional[asyncio.Task] = None
         self._running: bool = False
         self._chat: Optional[pytchat.LiveChat] = None
+        self._salt: str = ""
+        self.last_error: str = ""
+
+    async def _set_status(self, status: str, message: str = "") -> None:
+        """Actualiza el estado del chat, lo guarda en la sesión activa y avisa al panel."""
+        previous = self.state.chat_status
+        if status == CHAT_CAIDO and previous != CHAT_CAIDO:
+            self.state.chat_drop_count += 1
+        self.state.chat_status = status
+        self.state.is_chat_connected = status == CHAT_OK
+        if self.state.is_session_active and self.state.session_id:
+            try:
+                await update_session(
+                    self.state.session_id, chat_estado=status, chat_caidas=self.state.chat_drop_count
+                )
+            except Exception as db_err:
+                logger.debug(f"No se pudo guardar el estado del chat: {db_err}")
+        try:
+            await self.ws_manager.broadcast_to_dashboards({
+                "event": "chat_status",
+                "connected": status == CHAT_OK,
+                "estado": status,
+                "video_id": self.video_id or "",
+                "message": message,
+            })
+        except Exception:
+            pass
+
+    async def handle_item(self, item: Any) -> Optional[Dict[str, Any]]:
+        """Procesa un mensaje de pytchat. Devuelve lo registrado (None si se descartó)."""
+        author = getattr(item, "author", None)
+        author_name = getattr(author, "name", "") or "Desconocido"
+        message_text = getattr(item, "message", "") or ""
+        if not message_text:
+            return None
+        is_owner = getattr(author, "isChatOwner", False) is True
+        if is_owner:
+            # Mensajes del propio creador: solo se muestran en el panel, no son contexto ni se guardan
+            await self.ws_manager.broadcast_to_dashboards({
+                "event": "chat_message", "autor": author_name, "texto": message_text,
+                "es_creador": True, "timestamp": getattr(item, "datetime", ""),
+            })
+            return None
+        pseudo = pseudonymize(author_name, self._salt)
+        await self.state.add_chat_message(pseudo, message_text)
+        # El panel local muestra el nombre visible en vivo; no se guarda en ningún sitio
+        await self.ws_manager.broadcast_to_dashboards({
+            "event": "chat_message", "autor": author_name, "seudonimo": pseudo, "texto": message_text,
+            "timestamp": getattr(item, "datetime", ""),
+        })
+        if self.state.is_session_active and self.state.session_id:
+            try:
+                await save_chat_message(sesion_id=self.state.session_id, autor=pseudo, texto=message_text)
+            except Exception as db_err:
+                logger.error(f"Error al guardar mensaje en SQLite: {db_err}")
+        return {"autor": pseudo, "texto": message_text}
 
     @property
     def ws_manager(self):
@@ -118,96 +186,43 @@ class YouTubeChatService:
 
         self._task = None
         self.video_id = None
-        self.state.is_chat_connected = False
         self.state.youtube_video_id = ""
-
-        # Notificar al dashboard sobre la desconexión
-        await self.ws_manager.broadcast_to_dashboards({
-            "event": "chat_status",
-            "connected": False,
-            "video_id": "",
-            "message": "Chat desconectado."
-        })
+        await self._set_status(SIN_CHAT, "Chat desconectado.")
 
         logger.info(f"Escucha de chat detenida para: {stopped_id}")
         return {"success": True, "message": "Chat de YouTube desconectado exitosamente."}
 
     async def _listen_loop(self, video_id: str) -> None:
-        """Bucle principal no bloqueante que extrae mensajes de pytchat."""
+        """Bucle no bloqueante que extrae mensajes de pytchat. Si falla, la app sigue sin chat."""
         try:
-            # Crear la instancia de pytchat
+            try:
+                self._salt = (await get_user_config()).sal_seudonimo
+            except Exception:
+                self._salt = ""
+            await self._set_status(CONECTANDO, "Conectando al chat de YouTube Live...")
             self._chat = await asyncio.to_thread(pytchat.create, video_id=video_id)
-            self.state.is_chat_connected = True
-
-            await self.ws_manager.broadcast_to_dashboards({
-                "event": "chat_status",
-                "connected": True,
-                "video_id": video_id,
-                "message": "Conectado al chat de YouTube Live."
-            })
-
+            await self._set_status(CHAT_OK, "Conectado al chat de YouTube Live.")
             logger.info(f"Conexión establecida con pytchat para {video_id}.")
 
             while self._running:
                 is_alive = await asyncio.to_thread(self._chat.is_alive)
                 if not is_alive:
-                    logger.warning(f"La transmisión {video_id} no está en vivo o el chat ha finalizado.")
-                    self.state.is_chat_connected = False
-                    await self.ws_manager.broadcast_to_dashboards({
-                        "event": "chat_status",
-                        "connected": False,
-                        "video_id": video_id,
-                        "message": "La transmisión en vivo no está activa o el chat se ha cerrado."
-                    })
+                    logger.warning(f"El chat de {video_id} no está activo; el sistema sigue sin chat.")
+                    await self._set_status(
+                        CHAT_CAIDO, "El chat no responde o el directo terminó. Las sugerencias siguen sin chat."
+                    )
                     break
-
-                # Obtener mensajes en un hilo secundario para no bloquear el loop principal
                 data = await asyncio.to_thread(self._chat.get)
-                items = data.items if data else []
-
-                for item in items:
-                    author_name = getattr(item.author, "name", "Desconocido")
-                    message_text = getattr(item, "message", "")
-
-                    if not message_text:
-                        continue
-
-                    # 1. Actualizar la ventana deslizante y el temporizador en memoria
-                    await self.state.add_chat_message(author_name, message_text)
-
-                    # 2. Emitir el mensaje en tiempo real al panel web
-                    await self.ws_manager.broadcast_to_dashboards({
-                        "event": "chat_message",
-                        "autor": author_name,
-                        "texto": message_text,
-                        "timestamp": getattr(item, "datetime", "")
-                    })
-
-                    # 3. Persistir en SQLite únicamente si hay sesión activa
-                    if self.state.is_session_active and self.state.session_id:
-                        try:
-                            await save_chat_message(
-                                sesion_id=self.state.session_id,
-                                autor=author_name,
-                                texto=message_text
-                            )
-                        except Exception as db_err:
-                            logger.error(f"Error al guardar mensaje en SQLite: {db_err}")
-
-                # Esperar 1 segundo antes de pedir el siguiente bloque de chat
+                for item in (data.items if data else []):
+                    await self.handle_item(item)
                 await asyncio.sleep(1.0)
 
         except asyncio.CancelledError:
             logger.info(f"Tarea de escucha de chat cancelada para {video_id}.")
         except Exception as exc:
-            logger.error(f"Error crítico en el chat de YouTube ({video_id}): {exc}")
-            self.state.is_chat_connected = False
-            await self.ws_manager.broadcast_to_dashboards({
-                "event": "chat_status",
-                "connected": False,
-                "video_id": video_id,
-                "message": f"Error en la conexión del chat: {str(exc)}"
-            })
+            self.last_error = str(exc)
+            logger.error(f"Error en el chat de YouTube ({video_id}): {exc}. El sistema sigue sin chat.")
+            await self._set_status(CHAT_CAIDO, f"Error en el chat: {exc}. Las sugerencias siguen sin chat.")
         finally:
             self._running = False
             self.state.is_chat_connected = False

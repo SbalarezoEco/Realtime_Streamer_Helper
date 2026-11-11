@@ -69,7 +69,7 @@ async def test_order_validation_rejects_bad_input(db_file):
         ):
             res = await client.put("/api/config/providers/order", json={"orden": bad})
             assert res.status_code == 422, bad
-        assert (await client.get("/api/config/providers")).json()["orden"] == ["gemini", "groq", "claude", "openai"]
+        assert (await client.get("/api/config/providers")).json()["orden"] == ["groq", "gemini", "claude", "openai"]
 
         res = await client.patch("/api/config/providers/gemini", json={"modelo": "gemini-inventado"})
         assert res.status_code == 422

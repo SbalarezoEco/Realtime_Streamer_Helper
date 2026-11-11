@@ -1,4 +1,8 @@
-"""Enrutador de IA con cola de respaldo: Gemini, Claude, Groq y ChatGPT en el orden elegido.
+"""Enrutador de IA sobre la capa de proveedores (Groq por defecto; Gemini, Claude y ChatGPT opcionales).
+
+- Modo piloto (`single_provider=True`): se usa SOLO el primer proveedor activo con clave y su
+  modelo, para que todas las sesiones usen el mismo proveedor y modelo. Si está en pausa o falla,
+  no se salta a otro proveedor: quien llama recurre a caché o banco semilla.
 
 - El orden, el interruptor, la clave y el modelo de cada proveedor se guardan en SQLite.
 - Cada proveedor tiene su propia pausa según el tipo de fallo (no hay un circuito global).
@@ -165,6 +169,21 @@ class LLMService:
         # una recarga no debe restaurar su pausa (la memoria manda hasta la próxima escritura buena).
         self._unsynced: Set[str] = set()
         self.last_response: Optional[Dict[str, Any]] = None
+        # Parámetros de generación configurables (se sincronizan desde Configuracion_Usuario)
+        self.single_provider: bool = False
+        self.temperature: float = 0.7
+        self.max_tokens: int = 300
+
+    def apply_generation_settings(
+        self, single_provider: Optional[bool] = None, temperature: Optional[float] = None,
+        max_tokens: Optional[int] = None,
+    ) -> None:
+        if single_provider is not None:
+            self.single_provider = bool(single_provider)
+        if temperature is not None:
+            self.temperature = max(0.0, min(2.0, float(temperature)))
+        if max_tokens is not None:
+            self.max_tokens = max(32, min(4096, int(max_tokens)))
 
     # ------------------------------------------------------------------ configuración
     @staticmethod
@@ -303,8 +322,21 @@ class LLMService:
         now = self._clock()
         return [p for p in self._providers if p.enabled and p.api_key and not self._is_paused(p.id, now)]
 
+    def primary_provider(self) -> Optional[ProviderSettings]:
+        """Primer proveedor activo y con clave en el orden (esté o no en pausa)."""
+        return next((p for p in self._providers if p.enabled and p.api_key), None)
+
+    def chain_candidates(self) -> List[ProviderSettings]:
+        """Proveedores que puede probar una cadena. En modo piloto, solo el principal si no está en pausa."""
+        if self.single_provider:
+            primary = self.primary_provider()
+            if primary is None or self._is_paused(primary.id):
+                return []
+            return [primary]
+        return self.available_providers()
+
     def has_available_provider(self) -> bool:
-        return bool(self.available_providers())
+        return bool(self.chain_candidates())
 
     def has_any_key(self) -> bool:
         return any(p.api_key for p in self._providers)
@@ -349,7 +381,7 @@ class LLMService:
         return status
 
     def summary(self) -> Dict[str, Any]:
-        available = self.available_providers()
+        available = self.chain_candidates()
         active = available[0] if available else None
         configured = [p for p in self._providers if p.enabled and p.api_key]
         if active:
@@ -369,6 +401,9 @@ class LLMService:
             "disponibles": len(available),
             "configurados": len(configured),
             "ultima_respuesta": self.last_response,
+            "un_solo_proveedor": self.single_provider,
+            "temperatura": self.temperature,
+            "max_tokens": self.max_tokens,
         }
 
     # ------------------------------------------------------------------ registro de resultados
@@ -496,7 +531,8 @@ class LLMService:
         *,
         parse: Optional[Callable[[str], Dict[str, Any]]] = None,
         json_mode: bool = True,
-        max_tokens: int = 2048,
+        max_tokens: Optional[int] = None,
+        temperature: Optional[float] = None,
         call_timeout: Optional[float] = None,
         chain_budget: Optional[float] = None,
         purpose: str = "sugerencias",
@@ -505,7 +541,9 @@ class LLMService:
         call_timeout = call_timeout or self.BATCH_CALL_TIMEOUT
         chain_budget = chain_budget or self.BATCH_CHAIN_BUDGET
         # Copias: si la clave cambia en memoria durante la cadena, esta petición sigue con la suya
-        snapshot = [replace(p) for p in self.available_providers()]
+        snapshot = [replace(p) for p in self.chain_candidates()]
+        max_tokens = self.max_tokens if max_tokens is None else max_tokens
+        temperature = self.temperature if temperature is None else temperature
         versions = {p.id: self._config_version[p.id] for p in snapshot}
         attempts: List[Dict[str, Any]] = []
         if not snapshot:
@@ -528,7 +566,8 @@ class LLMService:
                     reply = await asyncio.wait_for(
                         lp.generate(
                             self._http(), provider.id, provider.api_key, provider.model,
-                            system, prompt, json_mode=json_mode, max_tokens=max_tokens, timeout=timeout,
+                            system, prompt, json_mode=json_mode, max_tokens=max_tokens,
+                            temperature=temperature, timeout=timeout,
                         ),
                         timeout=timeout,
                     )
@@ -667,7 +706,7 @@ Responde ÚNICAMENTE con un objeto JSON válido con esta estructura exacta:
 }}
 """
         result = await self.run_chain(
-            system, prompt, parse=self._parse_batch, json_mode=True, max_tokens=2048,
+            system, prompt, parse=self._parse_batch, json_mode=True, max_tokens=max(self.max_tokens, 2048),
             call_timeout=self.BATCH_CALL_TIMEOUT, chain_budget=self.BATCH_CHAIN_BUDGET,
             purpose="sugerencias",
         )
@@ -689,6 +728,109 @@ Responde ÚNICAMENTE con un objeto JSON válido con esta estructura exacta:
             "modelo": result.model,
             "tokens_usados": result.tokens,
             "is_429": False,
+            "intentos": result.attempts,
+        }
+
+    # Tiempo máximo de una sugerencia por disparo: el creador está en silencio esperando
+    SUGGESTION_CALL_TIMEOUT = 10.0
+    SUGGESTION_CHAIN_BUDGET = 12.0
+
+    SUGGESTION_SYSTEM = (
+        "Eres un apoyo discreto para un creador de contenido que transmite en vivo en YouTube y "
+        "acaba de quedarse sin qué decir. Solo el creador ve tu sugerencia; no se publica en el chat. "
+        "Tu objetivo es que el creador pueda seguir hablando con naturalidad, no aumentar la "
+        "participación del chat. Respondes únicamente con JSON válido."
+    )
+
+    @staticmethod
+    def _parse_single(text: str) -> Dict[str, Any]:
+        data = lp.extract_json_object(text)
+        value = data.get("sugerencia")
+        if isinstance(value, list):
+            value = value[0] if value else ""
+        suggestion = " ".join(str(value or "").strip().strip('"').split())
+        if not 8 <= len(suggestion) <= 400:
+            raise ValueError("el JSON no trae una 'sugerencia' de longitud válida")
+        return {"sugerencia": suggestion}
+
+    @staticmethod
+    def build_suggestion_prompt(
+        transcript: str,
+        chat_messages: List[Dict[str, Any]],
+        category: str,
+        stream_title: str,
+        avoid: List[str],
+    ) -> str:
+        """Prompt de una sugerencia por disparo. Público para poder revisarlo en pruebas."""
+        transcript = (transcript or "").strip()
+        transcript_block = transcript if transcript else "(no hay transcripción reciente: el creador lleva un rato sin hablar)"
+        chat_lines = [
+            f"- {m.get('autor', 'esp')}: {str(m.get('texto', '')).strip()}"
+            for m in chat_messages if str(m.get("texto", "")).strip()
+        ]
+        chat_block = "\n".join(chat_lines) if chat_lines else "(sin mensajes del chat)"
+        avoid_lines = [f"- {t}" for t in avoid if t]
+        avoid_block = "\n".join(avoid_lines) if avoid_lines else "(ninguna todavía)"
+        return f"""Contexto de la transmisión:
+- Categoría: {category or 'general'}
+- Título: {stream_title or '(sin título)'}
+
+Lo que el creador dijo en los últimos minutos (transcripción automática, puede tener errores):
+\"\"\"{transcript_block}\"\"\"
+
+Mensajes recientes del chat (autores seudonimizados; puede estar vacío):
+{chat_block}
+
+Sugerencias ya mostradas en esta sesión (NO las repitas ni las parafrasees):
+{avoid_block}
+
+Tarea: escribe UNA sola sugerencia breve (1 o 2 oraciones) en español para que el creador
+continúe hablando. Puede ser un tema, una pregunta que el creador se haga a sí mismo en voz alta
+o una anécdota relacionada con lo que venía diciendo.
+Reglas:
+1. Básate sobre todo en lo que el creador venía diciendo; usa la categoría y el título si no hay transcripción.
+2. Si hay mensajes del chat, puedes (no es obligatorio) proponer responder o comentar lo que opinó el chat.
+3. No le pidas que active el chat, que pida comentarios, likes o suscripciones, ni que haga preguntas para que los espectadores escriban.
+4. Háblale al creador en segunda persona, de forma natural y concreta.
+
+Responde ÚNICAMENTE con este JSON: {{"sugerencia": "..."}}"""
+
+    async def generate_contextual_suggestion(
+        self,
+        transcript: str,
+        chat_messages: Optional[List[Dict[str, Any]]] = None,
+        category: str = "",
+        stream_title: str = "",
+        avoid: Optional[List[str]] = None,
+        clock: Callable[[], float] = time.time,
+    ) -> Dict[str, Any]:
+        """Una llamada por disparo con el contexto actual. Devuelve texto, origen, tokens y marcas
+        de tiempo de solicitud y respuesta (epoch). Si falla, `ok` es False y el llamador usa respaldo."""
+        prompt = self.build_suggestion_prompt(
+            transcript, chat_messages or [], category, stream_title, (avoid or [])[-3:]
+        )
+        t_request = clock()
+        if not self.has_available_provider():
+            return {"ok": False, "error": "Sin proveedor de IA disponible", "t_solicitud": t_request,
+                    "t_respuesta": clock(), "intentos": []}
+        result = await self.run_chain(
+            self.SUGGESTION_SYSTEM, prompt, parse=self._parse_single, json_mode=True,
+            call_timeout=self.SUGGESTION_CALL_TIMEOUT, chain_budget=self.SUGGESTION_CHAIN_BUDGET,
+            purpose="sugerencia",
+        )
+        t_response = clock()
+        if not result.ok:
+            limited = any(str(a.get("resultado", "")).startswith(lp.LIMITE) for a in result.attempts)
+            return {"ok": False, "error": result.error, "is_429": limited, "intentos": result.attempts,
+                    "t_solicitud": t_request, "t_respuesta": t_response}
+        return {
+            "ok": True,
+            "texto": (result.data or {}).get("sugerencia", ""),
+            "proveedor": result.provider,
+            "modelo": result.model,
+            "tokens_usados": result.tokens,
+            "t_solicitud": t_request,
+            "t_respuesta": t_response,
             "intentos": result.attempts,
         }
 
@@ -733,13 +875,13 @@ Responde ÚNICAMENTE con un objeto JSON válido con esta estructura exacta:
             purpose="informe",
         )
 
-    # ------------------------------------------------------------------ similitud local
-    async def compute_similarity(self, text1: str, text2: str) -> float:
-        """Calcula la similitud semántica y léxica de manera 100% local y determinista.
+    # ------------------------------------------------------------------ correspondencia estimada
+    async def compute_estimated_correspondence(self, text1: str, text2: str) -> float:
+        """«Correspondencia estimada» entre la sugerencia y lo que dijo el creador (0-1).
 
-        No realiza llamadas de red ni consume cuota de API, garantizando 0 RPD en validación.
-        Combina correspondencia difusa de secuencias (Gestalt), solapamiento de tokens (Jaccard)
-        y coeficientes de n-gramas de caracteres.
+        Es una medida LÉXICA, local y determinista (SequenceMatcher, Jaccard de palabras y
+        trigramas de caracteres); no entiende sinónimos ni paráfrasis. No mide si la sugerencia
+        se usó: el uso real se mide con la revisión del creador (CSV de revisión).
         """
         t1 = text1.strip().lower()
         t2 = text2.strip().lower()

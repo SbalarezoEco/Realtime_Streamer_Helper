@@ -16,8 +16,9 @@ TRANSIENT_VIEWER_STATUSES = frozenset({"error", "esperando"})
 class AppStateManager:
     """Gestor de estado centralizado, thread-safe e inyectable.
     
-    Controla el ciclo de vida de la sesión activa, la ventana deslizante de chat,
-    los temporizadores del gatillo dual y las métricas en tiempo real.
+    Controla el ciclo de vida de la sesión (condición A o B), la ventana de chat (solo contexto),
+    el silencio de VOZ del creador (lo único que dispara el gatillo), los periodos de silencio
+    registrados para el estudio y el búfer de transcripción reciente.
     """
 
     def __init__(self, max_chat_buffer: int = 20):
@@ -28,18 +29,34 @@ class AppStateManager:
         self.session_id: Optional[str] = None
         self.is_session_active: bool = False
         self.session_start_time: Optional[float] = None
+        # Condición del piloto: "A" (sin asistencia, solo registro) o "B" (con sugerencias)
+        self.session_condition: str = "B"
 
-        # Métricas de Transmisión
+        # Métricas de Transmisión. Los espectadores son solo informativos: ya no deciden nada.
         self.concurrent_viewers: int = 0
         self.youtube_video_id: str = ""
         self.is_chat_connected: bool = False
+        # Estado del chat para el panel y el registro: sin_chat | conectando | chat_ok | chat_caido
+        self.chat_status: str = "sin_chat"
+        self.chat_drop_count: int = 0
         self.is_mic_active: bool = False
 
         # Inactividad y Temporizadores (Monotonic timestamps)
         now = time.monotonic()
         self.last_chat_timestamp: float = now
         self.last_voice_timestamp: float = now
+        self.last_voice_wall: float = time.time()
         self.last_suggestion_timestamp: float = 0.0
+        # Detector de voz realmente usado (silero | rms | rms_respaldo) y umbral de silencio vigente
+        self.voice_detector: str = "rms"
+        self.silence_threshold_seconds: float = 15.0
+        # Periodos de silencio de voz cerrados y aún no guardados en SQLite
+        self._pending_silences: List[Dict[str, Any]] = []
+        # Búfer de transcripción reciente (texto con marcas de tiempo; nunca audio)
+        self.transcript_buffer_seconds: float = 150.0
+        self._transcript: deque[Dict[str, Any]] = deque()
+        # Últimas sugerencias mostradas en la sesión (para pedir al modelo que no las repita)
+        self.recent_suggestions: deque[str] = deque(maxlen=3)
 
         # Ventana deslizante de mensajes en memoria
         self._chat_window: deque[Dict[str, Any]] = deque(maxlen=max_chat_buffer)
@@ -78,17 +95,25 @@ class AppStateManager:
         # Tareas en segundo plano activas
         self._background_tasks: List[asyncio.Task] = []
 
-    async def start_session(self, session_id: Optional[str] = None) -> str:
-        """Inicia una nueva sesión de asistencia en vivo."""
+    async def start_session(self, session_id: Optional[str] = None, condition: str = "B") -> str:
+        """Inicia una nueva sesión. `condition` es "A" (solo registro) o "B" (con sugerencias)."""
+        condition = (condition or "B").strip().upper()
+        if condition not in ("A", "B"):
+            raise ValueError("La condición de la sesión debe ser 'A' o 'B'.")
         async with self._lock:
             if not session_id:
                 session_id = f"stream_{int(time.time())}"
             self.session_id = session_id
+            self.session_condition = condition
             self.is_session_active = True
             self.session_start_time = time.time()
             now = time.monotonic()
             self.last_chat_timestamp = now
             self.last_voice_timestamp = now
+            self.last_voice_wall = time.time()
+            self._pending_silences = []
+            self._transcript.clear()
+            self.recent_suggestions.clear()
             self.last_suggestion_timestamp = 0.0
             self.consecutive_ignored_suggestions = 0
             self.active_suggestion = None
@@ -103,20 +128,23 @@ class AppStateManager:
             if not self.is_session_active:
                 return None
             ended_id = self.session_id
+            # Un silencio que seguía abierto al cerrar la sesión también cuenta si superó el umbral
+            self._close_silence(time.time())
             self.is_session_active = False
             self.active_suggestion = None
             self.is_evaluating_validation = False
             logger.info(f"Sesión finalizada: {ended_id}")
             return ended_id
 
-    async def add_chat_message(self, autor: str, texto: str) -> None:
-        """Registra un mensaje en la ventana deslizante y actualiza el timestamp de chat."""
+    async def add_chat_message(self, autor: str, texto: str, es_creador: bool = False) -> None:
+        """Registra un mensaje en la ventana de chat (contexto). `autor` debe llegar seudonimizado."""
         async with self._lock:
             self.last_chat_timestamp = time.monotonic()
             self._chat_window.append({
                 "autor": autor,
                 "texto": texto,
-                "timestamp": time.time()
+                "timestamp": time.time(),
+                "es_creador": es_creador,
             })
 
     async def get_recent_chat_context(self) -> List[Dict[str, Any]]:
@@ -129,45 +157,91 @@ class AppStateManager:
         return list(self._chat_window)
 
     async def update_audio_level(self, rms: float, is_speech: bool) -> None:
-        """Actualiza el nivel de audio RMS y el temporizador de voz si hubo habla."""
+        """Actualiza el nivel de audio y, si hubo voz, el temporizador de voz."""
         self.current_audio_rms = rms
         if is_speech:
-            self.last_voice_timestamp = time.monotonic()
-            # Si el streamer habla, reducimos la racha de ignoradas
-            if self.consecutive_ignored_suggestions > 0:
-                self.consecutive_ignored_suggestions = max(0, self.consecutive_ignored_suggestions - 1)
+            self.mark_voice()
+
+    # ------------------------------------------------------------------ voz y silencios
+    def mark_voice(self, wall_time: Optional[float] = None, mono_time: Optional[float] = None) -> None:
+        """El detector oyó VOZ del creador. Cierra el periodo de silencio previo si superó el umbral.
+
+        Puede llamarse desde el hilo de audio (solo asignaciones y un append; sin await).
+        """
+        wall = time.time() if wall_time is None else wall_time
+        self._close_silence(wall)
+        self.last_voice_timestamp = time.monotonic() if mono_time is None else mono_time
+        self.last_voice_wall = wall
+
+    def _close_silence(self, now_wall: float) -> None:
+        """Registra el silencio [última voz, ahora] si duró al menos el umbral y hay sesión."""
+        if not self.is_session_active:
+            return
+        duration = now_wall - self.last_voice_wall
+        if duration >= self.silence_threshold_seconds:
+            self._pending_silences.append({
+                "t_inicio": self.last_voice_wall,
+                "t_fin": now_wall,
+                "duracion_s": round(duration, 3),
+                "detector": self.voice_detector,
+                "umbral_s": self.silence_threshold_seconds,
+            })
+        # Aunque no supere el umbral, el siguiente silencio empieza en esta voz
+        self.last_voice_wall = max(self.last_voice_wall, now_wall)
+
+    def drain_silence_periods(self) -> List[Dict[str, Any]]:
+        """Entrega (y vacía) los periodos de silencio cerrados pendientes de guardar."""
+        pending, self._pending_silences = self._pending_silences, []
+        return pending
+
+    def voice_silence_seconds(self) -> float:
+        return max(0.0, time.monotonic() - self.last_voice_timestamp)
+
+    # ------------------------------------------------------------------ transcripción
+    def add_transcript_segment(self, t_inicio: float, t_fin: float, texto: str) -> None:
+        texto = (texto or "").strip()
+        if not texto:
+            return
+        self._transcript.append({"t_inicio": t_inicio, "t_fin": t_fin, "texto": texto})
+        self._prune_transcript(t_fin)
+
+    def _prune_transcript(self, now_wall: Optional[float] = None) -> None:
+        now_wall = time.time() if now_wall is None else now_wall
+        limit = now_wall - self.transcript_buffer_seconds
+        while self._transcript and self._transcript[0]["t_fin"] < limit:
+            self._transcript.popleft()
+
+    def get_recent_transcript(self, now_wall: Optional[float] = None) -> str:
+        """Texto de los últimos `transcript_buffer_seconds` s (contexto principal del modelo)."""
+        self._prune_transcript(now_wall)
+        return " ".join(seg["texto"] for seg in self._transcript)
+
+    def get_transcript_between(self, start_wall: float, end_wall: float) -> str:
+        return " ".join(
+            seg["texto"] for seg in self._transcript
+            if seg["t_fin"] >= start_wall and seg["t_inicio"] <= end_wall
+        )
 
     async def can_fire_trigger(
         self,
-        chat_timeout_seconds: int,
-        voice_timeout_seconds: int,
-        cooldown_seconds: int
+        voice_timeout_seconds: float,
+        cooldown_seconds: float,
+        chat_timeout_seconds: Optional[float] = None,
     ) -> bool:
-        """Evalúa si las condiciones del Gatillo Dual y el Smart Backoff se cumplen."""
+        """¿Debe dispararse una sugerencia?
+
+        Solo cuenta el silencio de VOZ del creador durante el umbral y el cooldown entre
+        sugerencias. El chat ya no es condición (con chat vacío estaría siempre inactivo);
+        `chat_timeout_seconds` se acepta por compatibilidad y se ignora. En la condición A
+        nunca se dispara (modo registro).
+        """
         async with self._lock:
-            if not self.is_session_active:
+            if not self.is_session_active or self.session_condition != "B":
                 return False
-
-            # Si ya hay una sugerencia activa en evaluación, esperar a que culmine
-            if self.is_evaluating_validation:
-                return False
-
             now = time.monotonic()
-
-            # Cálculo de Smart Backoff: Si ignoró 3 sugerencias, duplicar cooldown
-            effective_cooldown = cooldown_seconds
-            if self.consecutive_ignored_suggestions >= 3:
-                effective_cooldown = cooldown_seconds * 2
-
-            # Verificación de Cooldown
-            if (now - self.last_suggestion_timestamp) < effective_cooldown:
+            if self.last_suggestion_timestamp and (now - self.last_suggestion_timestamp) < cooldown_seconds:
                 return False
-
-            # Verificación de Silencio de Chat y Voz
-            chat_silent = (now - self.last_chat_timestamp) >= chat_timeout_seconds
-            voice_silent = (now - self.last_voice_timestamp) >= voice_timeout_seconds
-
-            return chat_silent and voice_silent
+            return (now - self.last_voice_timestamp) >= voice_timeout_seconds
 
     async def record_suggestion_emitted(
         self,
@@ -196,17 +270,12 @@ class AppStateManager:
                 self.active_suggestion = None
                 self.is_evaluating_validation = False
 
-    async def record_validation_completed(self, is_accepted: bool) -> None:
-        """Registra el fin de la ventana de evaluación y ajusta el contador anti-spam."""
+    async def record_validation_completed(self, is_accepted: bool = False) -> None:
+        """Fin de la ventana de correspondencia estimada. Ya no cambia el cooldown (sin backoff):
+        el cooldown aplicado es siempre el configurado y registrado en la sesión."""
         async with self._lock:
             self.is_evaluating_validation = False
             self.active_suggestion = None
-            if is_accepted:
-                self.consecutive_ignored_suggestions = 0
-                logger.info("Sugerencia ACEPTADA por el streamer.")
-            else:
-                self.consecutive_ignored_suggestions += 1
-                logger.info(f"Sugerencia IGNORADA. Consecutivas ignoradas: {self.consecutive_ignored_suggestions}")
 
     # ==========================================================================
     # Búfer dinámico de sugerencias (con origen) y espectadores
@@ -344,6 +413,11 @@ class AppStateManager:
         return {
             "is_session_active": self.is_session_active,
             "session_id": self.session_id,
+            "session_condition": self.session_condition,
+            "chat_status": self.chat_status,
+            "voice_detector": self.voice_detector,
+            "silence_threshold_seconds": self.silence_threshold_seconds,
+            "transcript_words": len(self.get_recent_transcript().split()),
             "concurrent_viewers": self.concurrent_viewers,
             "is_chat_connected": self.is_chat_connected,
             "is_mic_active": self.is_mic_active,

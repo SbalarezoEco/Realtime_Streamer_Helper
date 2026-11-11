@@ -1,22 +1,16 @@
 """Un éxito de una petición anterior no borra una pausa registrada después.
 
-Secuencia: un lote queda pendiente; se cambia la categoría y se pide otro con la misma clave y
-modelo; el nuevo recibe 429 con Retry-After y pausa al proveedor; luego el lote viejo termina
+Secuencia: una petición queda pendiente; se pide otra con la misma clave y modelo; el nuevo recibe 429 con Retry-After y pausa al proveedor; luego el lote viejo termina
 bien. La pausa debe seguir en memoria y en SQLite hasta que pase el tiempo indicado.
 """
 
 import asyncio
-from unittest.mock import AsyncMock, MagicMock
-
 import httpx
 import pytest
 
-from app.core.state import AppStateManager
 from app.db.crud import get_provider_configs, save_provider_pause, update_provider_config
 from app.db.database import init_db
 from app.services import llm_providers as lp
-from app.services.trigger_service import TriggerService
-from app.services.validator_service import ValidatorService
 from tests.llm_fakes import FakeClock, FakeProviders, error, make_router, ok
 
 KEY = "gsk_SAMEKEY_1234567890abcdef"
@@ -55,23 +49,15 @@ async def test_old_batch_success_keeps_later_429_pause(tmp_path):
     llm.set_pause_persistence(
         lambda pid, until, kind, detail, **guard: save_provider_pause(pid, until, kind, detail, db_file, **guard)
     )
-    state = AppStateManager()
-    state.set_suggestion_context("gaming_general", "es")
-    trigger = TriggerService(
-        state_manager=state, llm_service=llm, validator_service=MagicMock(spec=ValidatorService),
-        ws_manager=AsyncMock(), db_path=db_file, ai_wait_seconds=0.1,
-    )
+    # Dos peticiones con la misma clave y modelo: la vieja sale primero y queda pendiente
+    old_refill = asyncio.create_task(llm.generate_suggestion_batch(category="gaming_general"))
+    await asyncio.wait_for(first_sent.wait(), 2)              # la petición vieja ya salió
+    new_refill = asyncio.create_task(llm.generate_suggestion_batch(category="gaming_story"))
 
-    old_refill = trigger.ensure_refill()
-    await asyncio.wait_for(first_sent.wait(), 2)              # el lote viejo ya salió
-    assert state.set_suggestion_context("gaming_story", None)  # cambio de categoría
-    new_refill = trigger.ensure_refill()
-    assert new_refill is not old_refill
-
-    assert await asyncio.wait_for(new_refill, 2) is False      # 429: groq queda en pausa
+    assert (await asyncio.wait_for(new_refill, 2))["error"]      # 429: groq queda en pausa
     expected_until = clock.now + RETRY_AFTER
     release.set()                                              # ahora termina bien el viejo
-    assert await asyncio.wait_for(old_refill, 2) is False      # se descarta por contexto caduco
+    assert not (await asyncio.wait_for(old_refill, 2)).get("error")  # éxito antiguo
     assert fake.calls_to("groq") == 2
 
     # Memoria: la pausa del 429 sigue entera
@@ -94,7 +80,6 @@ async def test_old_batch_success_keeps_later_429_pause(tmp_path):
     assert not (await llm.generate_suggestion_batch()).get("error")
     row = {c.proveedor: c for c in await get_provider_configs(db_file)}["groq"]
     assert row.pausa_hasta == 0 and row.pausa_tipo == ""
-    await trigger.stop()
 
 
 @pytest.mark.asyncio

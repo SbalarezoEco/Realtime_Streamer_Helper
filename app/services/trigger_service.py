@@ -1,30 +1,43 @@
-"""Dual Trigger Service monitoring chat and vocal silence to fire LLM suggestions."""
+"""Gatillo por silencio de VOZ del creador y generación contextual (una llamada por disparo).
+
+- Se dispara cuando el creador lleva en silencio de voz el umbral configurado y pasó el
+  cooldown. El chat no es condición: con chat vacío estaría siempre inactivo; solo es contexto.
+- Condición A (sin asistencia): modo registro. Se detectan y guardan los silencios, pero nunca
+  se genera ni se muestra nada.
+- Condición B: en cada disparo se pide UNA sugerencia al proveedor con la transcripción reciente,
+  los últimos N mensajes del chat (seudonimizados, sin los del propio creador), categoría y título.
+  Si la API falla, se usa respaldo: caché de sugerencias anteriores del LLM y, por último, el
+  banco semilla. Cada sugerencia registra su fuente (llm, cache, semilla) y sus marcas de tiempo.
+- Nada se publica en el chat: la sugerencia solo llega al widget que ve el creador.
+"""
 
 import asyncio
 import time
-from typing import Optional, Dict, Any, Set, Tuple
-from app.core.logging_config import logger
+from typing import Any, Dict, List, Optional
+
 from app.core.llm_catalog import PROVIDERS
+from app.core.logging_config import logger
 from app.core.state import AppStateManager
+from app.db.crud import (
+    get_cached_llm_suggestion,
+    get_user_config,
+    record_cached_suggestion_used,
+    save_cached_suggestions,
+    save_silence_periods,
+    save_suggestion,
+    update_suggestion_times,
+)
 from app.services.llm_service import LLMService
 from app.services.validator_service import ValidatorService
-from app.db.crud import (
-    get_user_config,
-    save_suggestion,
-    delete_suggestion,
-    get_next_cached_suggestion,
-    record_cached_suggestion_used,
-    save_cached_suggestions
-)
+
+SUGGESTION_TYPE = "continuar_hablando"
+FUENTE_LLM = "llm"
+FUENTE_CACHE = "cache"
+FUENTE_SEMILLA = "semilla"
 
 
 class TriggerService:
-    """Servicio del Gatillo Dual que orquesta la detección de inactividad y emisión de sugerencias."""
-
-    # Si el búfer está vacío, se espera a la IA como mucho esto antes de usar el respaldo local
-    DEFAULT_AI_WAIT_SECONDS = 3.0
-    # Por debajo de esta cantidad en el búfer se pide un lote nuevo en segundo plano
-    LOW_BUFFER_WATERMARK = 2
+    """Orquesta la detección de silencio de voz y la emisión de sugerencias."""
 
     def __init__(
         self,
@@ -32,9 +45,9 @@ class TriggerService:
         llm_service: LLMService,
         validator_service: ValidatorService,
         ws_manager: Optional[Any] = None,
-        check_interval_seconds: float = 1.5,
+        check_interval_seconds: float = 1.0,
         db_path: Optional[str] = None,
-        ai_wait_seconds: float = DEFAULT_AI_WAIT_SECONDS
+        clock=time.time,
     ):
         self.state = state_manager
         self.llm_service = llm_service
@@ -42,22 +55,14 @@ class TriggerService:
         self._ws_manager = ws_manager
         self.check_interval_seconds = check_interval_seconds
         self.db_path = db_path
-        self.ai_wait_seconds = ai_wait_seconds
+        self._clock = clock
         self._task: Optional[asyncio.Task] = None
         self._running: bool = False
-        self._refill_task: Optional[asyncio.Task] = None
-        # (generación, categoría, idioma) con los que se pidió el lote en curso
-        self._refill_context: Optional[Tuple[int, str, str]] = None
-        # Lotes pedidos con un contexto anterior: siguen hasta terminar, pero su resultado se descarta
-        self._stale_refills: Set[asyncio.Task] = set()
-
-    @property
-    def language(self) -> str:
-        return self.state.suggestion_language
-
-    @language.setter
-    def language(self, value: str) -> None:
-        self.state.set_suggestion_context(None, value)
+        self._fire_lock = asyncio.Lock()
+        # Valores vigentes (se registran en cada sugerencia)
+        self.voice_timeout_seconds: float = 15.0
+        self.cooldown_seconds: float = 75.0
+        self.chat_context_n: int = 10
 
     @property
     def ws_manager(self):
@@ -70,24 +75,34 @@ class TriggerService:
     def is_running(self) -> bool:
         return self._running and self._task is not None and not self._task.done()
 
+    async def _load_config(self) -> Any:
+        config = await get_user_config(self.db_path)
+        self.voice_timeout_seconds = float(config.tiempo_inactividad_voz)
+        self.cooldown_seconds = float(config.cooldown_segundos)
+        self.chat_context_n = int(config.chat_contexto_n)
+        self.state.silence_threshold_seconds = self.voice_timeout_seconds
+        self.state.transcript_buffer_seconds = float(config.buffer_transcripcion_segundos)
+        self.state.stream_category = config.categoria_stream or "gaming_general"
+        self.state.stream_title = config.titulo_stream or ""
+        self.llm_service.apply_generation_settings(
+            single_provider=config.llm_un_solo_proveedor,
+            temperature=config.llm_temperatura,
+            max_tokens=config.llm_max_tokens,
+        )
+        return config
+
     async def start(self) -> None:
-        """Inicia el bucle de monitoreo del gatillo en segundo plano."""
         if self.is_running:
             return
-
-        self._running = True
-        self._task = asyncio.create_task(self._monitor_loop())
-        logger.info("TriggerService (Gatillo Dual) iniciado.")
-        # Precalentar el búfer con IA sin bloquear el arranque de la sesión
         try:
-            config = await get_user_config(self.db_path)
-            self.state.set_suggestion_context(config.categoria_stream, config.idioma)
+            await self._load_config()
         except Exception as cfg_err:
             logger.debug(f"No se pudo leer la configuración al iniciar el gatillo: {cfg_err}")
-        self.ensure_refill()
+        self._running = True
+        self._task = asyncio.create_task(self._monitor_loop())
+        logger.info("Gatillo por silencio de voz iniciado.")
 
     async def stop(self) -> None:
-        """Detiene el bucle de monitoreo del gatillo."""
         self._running = False
         if self._task and not self._task.done():
             self._task.cancel()
@@ -96,353 +111,216 @@ class TriggerService:
             except asyncio.CancelledError:
                 pass
         self._task = None
-        if self._refill_task and not self._refill_task.done():
-            self._refill_task.cancel()
-            try:
-                await self._refill_task
-            except (asyncio.CancelledError, Exception):
-                pass
-        self._refill_task = None
-        self._refill_context = None
-        for stale in list(self._stale_refills):
-            stale.cancel()
-        self._stale_refills.clear()
-        logger.info("TriggerService detenido.")
+        await self.flush_silence_periods()
+        logger.info("Gatillo detenido.")
 
-    # ------------------------------------------------------------------ búfer de IA
-    @property
-    def is_refilling(self) -> bool:
-        return self._refill_task is not None and not self._refill_task.done()
-
-    def _current_context(self) -> Tuple[int, str, str]:
-        return (
-            self.state.buffer_generation,
-            self.state.stream_category or "gaming_general",
-            self.state.suggestion_language,
-        )
-
-    def ensure_refill(self) -> Optional[asyncio.Task]:
-        """Pide un lote nuevo en segundo plano si hay IA disponible y no hay otro vigente en curso.
-
-        Si el lote en curso se pidió para otra categoría/idioma, se deja terminar (su resultado se
-        descartará) y se pide otro con el contexto actual.
-        """
-        context = self._current_context()
-        if self.is_refilling:
-            if self._refill_context == context:
-                return self._refill_task
-            stale = self._refill_task
-            self._stale_refills.add(stale)
-            stale.add_done_callback(self._stale_refills.discard)
-            self._refill_task = None
-        if not self.llm_service.has_available_provider():
-            return None
-        generation, category, language = context
-        self._refill_context = context
-        self._refill_task = asyncio.create_task(self._refill_buffer(
-            category=category,
-            stream_title=self.state.stream_title,
-            language=language,
-            generation=generation,
-        ))
-        return self._refill_task
-
-    async def _refill_buffer(
-        self, category: str, stream_title: str, language: str, generation: Optional[int] = None
-    ) -> bool:
-        """Pide un lote a la cola de IA y lo guarda en el búfer y en la caché SQLite.
-
-        Si mientras se generaba cambió la categoría o el idioma, el lote se descarta entero
-        (ni búfer ni caché): OBS no debe recibir sugerencias del contexto anterior.
-        """
-        if generation is None:
-            generation = self.state.buffer_generation
+    async def flush_silence_periods(self, session_id: Optional[str] = None) -> int:
+        """Guarda en SQLite los periodos de silencio cerrados (condiciones A y B)."""
+        periods = self.state.drain_silence_periods()
+        target = session_id or self.state.session_id
+        if not periods or not target:
+            return 0
         try:
-            recent_chat = self.state.get_sliding_window()
-            batch = await self.llm_service.generate_suggestion_batch(
-                category=category,
-                stream_title=stream_title,
-                language=language,
-                recent_chat=recent_chat
-            )
-            anclas = batch.get("anclas") or []
-            rompehielos = batch.get("rompehielos") or []
-            if batch.get("error") or not (anclas or rompehielos):
-                logger.info(f"Lote de IA no disponible ({batch.get('error') or 'vacío'}). Se usa el respaldo local.")
-                return False
-            if not self.state.is_buffer_context_current(generation, category, language):
-                logger.info(
-                    f"Lote de IA descartado: se pidió para «{category}» en «{language}» y la categoría "
-                    f"o el idioma cambiaron mientras se generaba."
-                )
-                await self._notify_ai_status()
-                return False
-
-            proveedor = batch.get("proveedor") or ""
-            modelo = batch.get("modelo") or ""
-            self.state.add_buffered_suggestions("ancla_narrativa", anclas, proveedor=proveedor, modelo=modelo)
-            self.state.add_buffered_suggestions("rompehielos", rompehielos, proveedor=proveedor, modelo=modelo)
-
-            fuente_cache = f"{proveedor}:{modelo}" if proveedor else "ia"
-            cache_items = [
-                {"categoria": category, "tipo_sugerencia": "ancla_narrativa", "texto": t, "fuente": fuente_cache}
-                for t in anclas
-            ] + [
-                {"categoria": category, "tipo_sugerencia": "rompehielos", "texto": t, "fuente": fuente_cache}
-                for t in rompehielos
-            ]
-            try:
-                await save_cached_suggestions(cache_items, db_path=self.db_path)
-            except Exception as cache_err:
-                logger.debug(f"No se pudo guardar el lote en la caché SQLite: {cache_err}")
-            await self._notify_ai_status()
-            return True
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            logger.warning(f"Error inesperado rellenando el búfer de IA: {exc}")
-            return False
-
-    async def _notify_ai_status(self) -> None:
-        """Avisa al panel del estado de la cola de IA (quién responde y quién está en pausa)."""
-        if not self.ws_manager:
-            return
-        try:
-            await self.ws_manager.broadcast_to_dashboards({
-                "event": "ia_estado",
-                "resumen": self.llm_service.summary(),
-                "proveedores": self.llm_service.provider_status(),
-            })
-        except Exception as ws_err:
-            logger.debug(f"No se pudo notificar el estado de IA: {ws_err}")
+            return await save_silence_periods(target, periods, db_path=self.db_path)
+        except Exception as db_err:
+            logger.error(f"No se pudieron guardar los periodos de silencio: {db_err}")
+            return 0
 
     async def _monitor_loop(self) -> None:
-        """Bucle continuo de verificación de inactividad dual."""
         try:
             while self._running:
                 await asyncio.sleep(self.check_interval_seconds)
-
                 if not self.state.is_session_active:
                     continue
-
-                # Obtener configuración actual de inactividad desde SQLite
-                config = await get_user_config(self.db_path)
-                chat_timeout = config.tiempo_inactividad_chat
-                voice_timeout = config.tiempo_inactividad_voz
-                cooldown = config.cooldown_segundos
-
-                # Evaluar condiciones del gatillo
+                try:
+                    await self._load_config()
+                except Exception as cfg_err:
+                    logger.debug(f"Configuración no disponible en este ciclo: {cfg_err}")
+                await self.flush_silence_periods()
                 should_fire = await self.state.can_fire_trigger(
-                    chat_timeout_seconds=chat_timeout,
-                    voice_timeout_seconds=voice_timeout,
-                    cooldown_seconds=cooldown
+                    voice_timeout_seconds=self.voice_timeout_seconds,
+                    cooldown_seconds=self.cooldown_seconds,
                 )
-
                 if should_fire:
-                    logger.info("¡Gatillo Dual activado! Inactividad detectada en chat y voz.")
-                    self.state.set_suggestion_context(config.categoria_stream, config.idioma)
-                    await self.fire_trigger(language=config.idioma)
-
+                    logger.info(
+                        f"Gatillo activado: {self.state.voice_silence_seconds():.1f} s de silencio de voz "
+                        f"(umbral {self.voice_timeout_seconds:.0f} s)."
+                    )
+                    await self.fire_trigger()
         except asyncio.CancelledError:
-            logger.info("Bucle de monitoreo de gatillo cancelado.")
+            logger.info("Bucle del gatillo cancelado.")
         except Exception as exc:
             logger.error(f"Error inesperado en el bucle del gatillo: {exc}")
 
-    # Si la categoría o el idioma cambian mientras se elige la sugerencia, se vuelve a elegir
-    # como mucho estas veces; si siguen cambiando, no se emite nada (nunca contenido caducado).
-    MAX_CONTEXT_RETRIES = 3
+    # ------------------------------------------------------------------ contexto
+    def build_chat_context(self) -> List[Dict[str, Any]]:
+        """Últimos N mensajes del chat (ya seudonimizados y sin los del creador)."""
+        if self.chat_context_n <= 0:
+            return []
+        messages = [m for m in self.state.get_sliding_window() if not m.get("es_creador")]
+        return [{"autor": m.get("autor", ""), "texto": m.get("texto", "")} for m in messages[-self.chat_context_n:]]
 
-    async def _select_suggestion(self, suggestion_type: str, category: str, is_solo: bool) -> Dict[str, Any]:
-        """Elige texto y origen por capas: búfer, cola de IA, caché SQLite y banco semilla.
-
-        No emite nada: el llamador comprueba después que el contexto con el que se eligió
-        (categoría, idioma y generación del búfer) sigue vigente.
-        """
-        fuente = ""
-        # CAPA 1: Búfer dinámico precargado en memoria (0 ms / 0 llamadas)
-        item = self.state.pop_buffered_item(suggestion_type)
-        if item:
-            fuente = "buffer_dinamico"
-            logger.info(f"Sugerencia servida desde el búfer dinámico: '{item['texto'][:45]}...'")
-
-        # CAPA 2: Cola de IA (1 llamada = ~10 sugerencias). Se espera como mucho unos segundos;
-        # si tarda más, el lote sigue llegando en segundo plano y ahora se usa el respaldo local.
-        elif self.llm_service.has_available_provider() or self.is_refilling:
-            refill = self.ensure_refill()
-            if refill is not None and self.ai_wait_seconds > 0:
-                try:
-                    await asyncio.wait_for(asyncio.shield(refill), timeout=self.ai_wait_seconds)
-                except asyncio.TimeoutError:
-                    logger.info("La IA tarda: se usa el respaldo local mientras se rellena el búfer.")
-                except Exception as refill_err:
-                    logger.debug(f"Relleno de búfer falló: {refill_err}")
-                item = self.state.pop_buffered_item(suggestion_type)
-                if item:
-                    fuente = f"{item.get('proveedor') or 'ia'}_batch"
-
-        if item:
-            return {
-                "texto": item["texto"],
-                "fuente": fuente,
-                "proveedor": item.get("proveedor") or None,
-                "modelo": item.get("modelo") or None,
-                "item": item,
-            }
-
-        # CAPA 3: Caché persistente en SQLite (prioriza sugerencias históricas menos usadas)
+    async def _fallback(self, category: str, avoid: List[str]) -> Dict[str, Any]:
         try:
-            cached_text = await get_next_cached_suggestion(
-                categoria=category,
-                tipo_sugerencia=suggestion_type,
-                db_path=self.db_path
-            )
-            if cached_text:
-                logger.info(f"Sugerencia servida desde SQLite Caché: '{cached_text[:45]}...'")
-                return {"texto": cached_text, "fuente": "sqlite_cache", "proveedor": None, "modelo": None}
+            cached = await get_cached_llm_suggestion(category, exclude_texts=avoid, db_path=self.db_path)
+            if cached:
+                return {"texto": cached, "fuente": FUENTE_CACHE}
         except Exception as cache_err:
-            logger.debug(f"Error consultando caché SQLite: {cache_err}")
-
-        # CAPA 4: Banco Semilla Frío en memoria (100% garantizado en t=0)
+            logger.debug(f"Error consultando la caché: {cache_err}")
         from app.core.seed_bank import get_random_seed_suggestion
-        seed_text = get_random_seed_suggestion(category=category, is_solo=is_solo)
-        logger.info(f"Sugerencia servida desde Banco Semilla Frío: '{seed_text[:45]}...'")
-        return {"texto": seed_text, "fuente": "seed_bank_offline", "proveedor": None, "modelo": None}
+        text = get_random_seed_suggestion(category=category, is_solo=True)
+        for _ in range(5):
+            if text not in avoid:
+                break
+            text = get_random_seed_suggestion(category=category, is_solo=True)
+        return {"texto": text, "fuente": FUENTE_SEMILLA}
 
-    async def fire_trigger(
-        self,
-        language: Optional[str] = None,
-        is_manual: bool = False
-    ) -> Optional[Dict[str, Any]]:
-        """Ejecuta la generación y emisión de una sugerencia hacia OBS con salvaguarda en 5 capas.
-
-        La categoría y el idioma se capturan junto con la generación del búfer antes de elegir.
-        Elegir puede esperar a la IA, a SQLite o al bloqueo del estado; si durante cualquiera de
-        esas esperas cambia el contexto, lo elegido se descarta (también su fila en el registro)
-        y se vuelve a elegir con el contexto nuevo. Entre la última comprobación y el envío a OBS
-        no hay ningún `await`, así que lo que se emite siempre corresponde al contexto vigente.
-        """
+    # ------------------------------------------------------------------ disparo
+    async def fire_trigger(self, language: Optional[str] = None, is_manual: bool = False) -> Optional[Dict[str, Any]]:
+        """Genera y muestra una sugerencia (solo en condición B). `language` se ignora: español fijo."""
         if not self.state.is_session_active:
             logger.warning("Intento de disparar sugerencia sin una sesión activa.")
             return None
+        if self.state.session_condition != "B":
+            logger.info("Sesión en condición A (sin asistencia): no se generan sugerencias.")
+            return None
+        if self._fire_lock.locked():
+            return None
+        async with self._fire_lock:
+            return await self._fire(is_manual)
 
-        # Solo el idioma pedido por el llamador; en los reintentos manda lo que haya en el estado
-        self.state.set_suggestion_context(None, language)
-        stream_title = getattr(self.state, "stream_title", "")
-        tokens_used = 0
-        discarded_ids: Set[int] = set()
-        selection: Optional[Dict[str, Any]] = None
+    async def _fire(self, is_manual: bool) -> Optional[Dict[str, Any]]:
+        clock = self._clock
+        t_gatillo = clock()
+        t_inicio_silencio = self.state.last_voice_wall
+        # El cooldown cuenta desde el disparo: no se vuelve a disparar mientras se genera
+        self.state.last_suggestion_timestamp = time.monotonic()
 
-        for attempt in range(1, self.MAX_CONTEXT_RETRIES + 1):
-            # 1. Contexto de la sesión y audiencia en este intento
-            context = self._current_context()
-            _, category, _ = context
-            viewers = self.state.concurrent_viewers
-            is_solo = viewers <= 1
-            suggestion_type = "ancla_narrativa" if is_solo else "rompehielos"
+        category = self.state.stream_category or "gaming_general"
+        title = self.state.stream_title or ""
+        transcript = self.state.get_recent_transcript(t_gatillo)
+        chat_messages = self.build_chat_context()
+        avoid = list(self.state.recent_suggestions)[-3:]
 
-            selection = await self._select_suggestion(suggestion_type, category, is_solo)
-
-            # 2. Guardar en SQLite en la tabla Registro_Sugerencias_LLM
-            sug_id = 0
-            if self.state.is_buffer_context_current(*context):
-                try:
-                    sug_id = await save_suggestion(
-                        sesion_id=self.state.session_id or "sesion_default",
-                        texto_sugerencia=selection["texto"],
-                        espectadores=viewers,
-                        tokens_usados=tokens_used,
-                        tipo_sugerencia=suggestion_type,
-                        db_path=self.db_path,
-                        fuente=selection["fuente"],
-                        proveedor=selection["proveedor"] or "",
-                        modelo=selection["modelo"] or ""
-                    )
-                except Exception as db_err:
-                    logger.error(f"Error al guardar sugerencia en SQLite: {db_err}")
-
-            # 3. Actualizar estado y activar ventana de evaluación
-            if self.state.is_buffer_context_current(*context):
-                await self.state.record_suggestion_emitted(
-                    suggestion_id=sug_id,
-                    text=selection["texto"],
-                    suggestion_type=suggestion_type,
-                    viewers=viewers
-                )
-                if self.state.is_buffer_context_current(*context):
-                    break  # contexto estable: desde aquí hasta OBS no hay más esperas
-
-            # El contexto cambió durante una espera: lo elegido ya no vale
-            logger.info(
-                f"Sugerencia descartada antes de emitirse (intento {attempt}): se eligió para "
-                f"«{category}» y la categoría o el idioma cambiaron mientras se preparaba."
-            )
-            discarded_ids.add(sug_id)
-            try:
-                await delete_suggestion(sug_id, db_path=self.db_path)
-            except Exception as db_err:
-                logger.debug(f"No se pudo borrar la sugerencia descartada: {db_err}")
-            selection = None
+        result = await self.llm_service.generate_contextual_suggestion(
+            transcript=transcript, chat_messages=chat_messages, category=category,
+            stream_title=title, avoid=avoid, clock=clock,
+        )
+        tokens = 0
+        proveedor = modelo = ""
+        error_llm = ""
+        if result.get("ok") and result.get("texto"):
+            texto, fuente = result["texto"], FUENTE_LLM
+            proveedor, modelo = result.get("proveedor") or "", result.get("modelo") or ""
+            tokens = int(result.get("tokens_usados") or 0)
         else:
-            await self.state.discard_emitted_suggestion(discarded_ids)
-            logger.warning(
-                "No se emitió sugerencia: la categoría o el idioma cambiaron en cada uno de los "
-                f"{self.MAX_CONTEXT_RETRIES} intentos. El siguiente disparo usará el contexto nuevo."
-            )
+            error_llm = str(result.get("error") or "")
+            logger.info(f"Sin respuesta del proveedor ({error_llm or 'error'}): se usa respaldo local.")
+            chosen = await self._fallback(category, avoid)
+            texto, fuente = chosen["texto"], chosen["fuente"]
+
+        if not self.state.is_session_active or self.state.session_condition != "B":
+            logger.info("La sesión terminó mientras se generaba la sugerencia: no se muestra.")
             return None
 
-        suggestion_text = selection["texto"]
-        fuente = selection["fuente"]
-        proveedor: Optional[str] = selection["proveedor"]
-        modelo: Optional[str] = selection["modelo"]
+        sug_id = 0
+        try:
+            sug_id = await save_suggestion(
+                sesion_id=self.state.session_id or "sesion_default",
+                texto_sugerencia=texto,
+                espectadores=0,
+                tokens_usados=tokens,
+                tipo_sugerencia=SUGGESTION_TYPE,
+                db_path=self.db_path,
+                fuente=fuente,
+                proveedor=proveedor,
+                modelo=modelo,
+                condicion="B",
+                t_inicio_silencio=t_inicio_silencio,
+                t_gatillo=t_gatillo,
+                t_solicitud_llm=result.get("t_solicitud"),
+                t_respuesta_llm=result.get("t_respuesta"),
+                umbral_silencio_s=self.voice_timeout_seconds,
+                cooldown_s=self.cooldown_seconds,
+                palabras_transcripcion=len(transcript.split()),
+                mensajes_chat_contexto=len(chat_messages),
+                error_llm=error_llm[:300],
+            )
+        except Exception as db_err:
+            logger.error(f"Error al guardar la sugerencia en SQLite: {db_err}")
 
-        # Reponer el búfer en segundo plano si se está quedando vacío
-        if self.state.get_buffer_counts()[suggestion_type] < self.LOW_BUFFER_WATERMARK:
-            self.ensure_refill()
+        if fuente == FUENTE_LLM:
+            try:
+                await save_cached_suggestions([{
+                    "categoria": category, "tipo_sugerencia": SUGGESTION_TYPE, "texto": texto,
+                    "fuente": f"llm:{proveedor}:{modelo}",
+                }], db_path=self.db_path)
+            except Exception as cache_err:
+                logger.debug(f"No se pudo guardar la sugerencia en la caché: {cache_err}")
+        elif fuente == FUENTE_CACHE:
+            try:
+                await record_cached_suggestion_used(texto, db_path=self.db_path)
+            except Exception:
+                pass
+
+        self.state.recent_suggestions.append(texto)
+        await self.state.record_suggestion_emitted(
+            suggestion_id=sug_id, text=texto, suggestion_type=SUGGESTION_TYPE, viewers=0
+        )
 
         event_payload = {
             "event": "nueva_sugerencia",
             "id": sug_id,
-            "texto": suggestion_text,
-            "tipo": suggestion_type,
-            "espectadores": viewers,
+            "texto": texto,
+            "tipo": SUGGESTION_TYPE,
             "timeout": 15,
             "is_manual": is_manual,
             "fuente": fuente,
-            "proveedor": proveedor,
+            "proveedor": proveedor or None,
             "proveedor_nombre": PROVIDERS[proveedor].nombre if proveedor in PROVIDERS else None,
-            "modelo": modelo
+            "modelo": modelo or None,
+            "t_gatillo": t_gatillo,
         }
-
-        # Origen de la última sugerencia EMITIDA (el panel lo muestra aparte del último lote generado)
         self.state.last_emitted_origin = {
             "fuente": fuente,
-            "proveedor": proveedor,
+            "proveedor": proveedor or None,
             "nombre": event_payload["proveedor_nombre"],
-            "modelo": modelo,
+            "modelo": modelo or None,
             "hora": round(time.time(), 1),
         }
 
-        # 5. Emitir al widget de OBS Studio solo lo que necesita mostrar
         if self.ws_manager:
             await self.ws_manager.broadcast_to_widgets({
-                key: event_payload[key]
-                for key in ("event", "id", "texto", "tipo", "espectadores", "timeout", "is_manual")
+                key: event_payload[key] for key in ("event", "id", "texto", "tipo", "timeout", "is_manual")
             })
-
-            # Notificar también al panel de control
+        t_emitida = clock()
+        event_payload["t_emitida"] = t_emitida
+        if sug_id:
+            try:
+                await update_suggestion_times(sug_id, db_path=self.db_path, t_emitida=t_emitida)
+            except Exception as db_err:
+                logger.debug(f"No se pudo registrar t_emitida: {db_err}")
+        if self.ws_manager:
             await self.ws_manager.broadcast_to_dashboards(event_payload)
 
-        # Contar el uso de la caché solo cuando la sugerencia se emitió de verdad
-        if fuente == "sqlite_cache":
-            try:
-                await record_cached_suggestion_used(suggestion_text, db_path=self.db_path)
-            except Exception as cache_err:
-                logger.debug(f"No se pudo registrar el uso de la caché: {cache_err}")
-
-        # 6. Lanzar la ventana de validación de 30 segundos
-        self.validator_service.start_validation(
-            suggestion_id=sug_id,
-            suggestion_text=suggestion_text
+        logger.info(
+            f"Sugerencia #{sug_id} ({fuente}) mostrada en {1000 * (t_emitida - t_gatillo):.0f} ms desde el gatillo."
         )
-
+        self.validator_service.start_validation(
+            suggestion_id=sug_id, suggestion_text=texto, start_wall=t_emitida
+        )
         return event_payload
+
+    async def mark_visible(self, suggestion_id: int, t_visible: Optional[float] = None) -> bool:
+        """El widget confirmó que la sugerencia ya está en pantalla."""
+        t_visible = t_visible if t_visible is not None else self._clock()
+        try:
+            changed = await update_suggestion_times(suggestion_id, db_path=self.db_path, t_visible=t_visible)
+        except Exception as db_err:
+            logger.debug(f"No se pudo registrar t_visible: {db_err}")
+            return False
+        if changed and self.ws_manager:
+            await self.ws_manager.broadcast_to_dashboards({
+                "event": "sugerencia_visible", "id": suggestion_id, "t_visible": t_visible,
+            })
+        return changed

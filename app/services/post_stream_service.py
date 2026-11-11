@@ -1,4 +1,9 @@
-"""Post-stream session analysis service generating executive insights with the AI provider queue."""
+"""Informe post-stream. Usa la misma capa de proveedores que las sugerencias (`LLMService`),
+con el mismo proveedor y modelo del piloto; si no hay IA, genera un informe local.
+
+La «correspondencia estimada» es léxica y no mide si una sugerencia se usó; el uso real sale de
+la revisión del creador (CSV de revisión).
+"""
 
 import json
 from typing import Dict, Any
@@ -35,11 +40,11 @@ class PostStreamService:
                 "metricas_clave": {
                     "total_chat_mensajes": 0,
                     "total_sugerencias": 0,
-                    "tasa_aceptacion_pct": 0.0,
-                    "promedio_similitud": 0.0,
+                    "correspondencia_estimada_alta_pct": 0.0,
+                    "promedio_correspondencia_estimada": 0.0,
                     "total_tokens": 0
                 },
-                "consejos_retencion": ["Inicia la transmisión hablando en voz alta de tus planes para romper el hielo."],
+                "consejos_retencion": ["Si te quedas sin tema, retoma en voz alta lo último que estabas contando."],
                 "areas_mejora": ["Monitorea que el micrófono y el chat de YouTube estén conectados antes de comenzar."],
                 "markdown_completo": (
                     f"# Reporte Post-Stream: {session_id}\n\n"
@@ -53,11 +58,10 @@ class PostStreamService:
             val = await get_validation_by_suggestion_id(sug.id, db_path)
             detalles_sugerencias.append({
                 "texto": sug.texto_sugerencia,
-                "tipo": sug.tipo_sugerencia,
-                "espectadores": sug.espectadores,
-                "estado": val.estado if val else "Pendiente",
-                "score_similitud": val.score_similitud if val else 0.0,
-                "lo_que_dijo_el_streamer": val.texto_transcrito if val else "",
+                "correspondencia_estimada": val.estado if val else "Pendiente",
+                "valor_correspondencia_estimada": val.score_similitud if val else 0.0,
+                "lo_que_dijo_el_creador_despues": val.texto_transcrito if val else "",
+                "fuente": sug.fuente or "local",
                 "origen": PROVIDERS[sug.proveedor].nombre if sug.proveedor in PROVIDERS else (sug.fuente or "local")
             })
 
@@ -70,12 +74,13 @@ class PostStreamService:
         }
 
         system_instruction = (
-            "Eres un analista senior de producción y retención para streamers de YouTube Live y Twitch. "
-            "Se te proporciona el registro completo de una transmisión en vivo, incluyendo el volumen de chat, "
-            "las sugerencias de interacción propuestas por la IA y si el streamer las aceptó o ignoró.\n"
-            "Debes generar un análisis constructivo, profesional y motivador en formato JSON estricto con las siguientes claves:\n"
-            "1. 'resumen_ejecutivo': Párrafo que resume el tono y la interacción de la sesión.\n"
-            "2. 'consejos_retencion': Lista de 3 consejos prácticos basados en la respuesta de la audiencia y silencios.\n"
+            "Eres un analista que ayuda a microstreamers de YouTube Live a no quedarse sin qué decir. "
+            "Se te proporciona el registro de una transmisión: volumen de chat, las sugerencias que el sistema "
+            "mostró al creador para que siguiera hablando y una 'correspondencia estimada' LÉXICA entre cada "
+            "sugerencia y lo que el creador dijo después (no prueba que la haya usado).\n"
+            "Debes generar un análisis constructivo y prudente en formato JSON estricto con las siguientes claves:\n"
+            "1. 'resumen_ejecutivo': Párrafo que resume la sesión sin exagerar.\n"
+            "2. 'consejos_retencion': Lista de 3 consejos prácticos para sostener la conversación en los silencios.\n"
             "3. 'areas_mejora': Lista de 3 puntos técnicos o narrativos específicos a mejorar.\n"
             "4. 'markdown_completo': Informe integral formateado en Markdown listo para descargar o leer."
         )
@@ -113,23 +118,24 @@ class PostStreamService:
                 logger.error(f"Error al generar reporte post-stream con IA: {exc}")
 
         # Fallback analítico local garantizado
-        tasa = metrics["tasa_aceptacion_pct"]
+        tasa = metrics["correspondencia_estimada_alta_pct"]
         resumen = (
             f"Sesión completada con {total_chat_messages} mensajes de chat y {metrics['total_sugerencias']} "
-            f"sugerencias emitidas. El streamer tuvo una tasa de aceptación del {tasa}%."
+            f"sugerencias mostradas. Correspondencia estimada alta en el {tasa}% (medida léxica; "
+            f"el uso real se revisa en el CSV de revisión)."
         )
         markdown = (
             f"# 📊 Reporte Post-Stream: {session_id}\n\n"
             f"## 📈 Métricas Generales\n"
             f"- **Mensajes de Chat:** {total_chat_messages}\n"
-            f"- **Sugerencias Generadas:** {metrics['total_sugerencias']}\n"
-            f"- **Sugerencias Aceptadas:** {metrics['total_aceptadas']}\n"
-            f"- **Tasa de Aceptación:** {tasa}%\n"
+            f"- **Sugerencias mostradas:** {metrics['total_sugerencias']}\n"
+            f"- **Con correspondencia estimada alta:** {metrics['total_correspondencia_alta']}\n"
+            f"- **Correspondencia estimada alta (léxica):** {tasa}%\n"
             f"- **Tokens Consumidos:** {metrics['total_tokens']}\n\n"
             f"## 💡 Resumen\n{resumen}\n\n"
             f"## 🎯 Recomendaciones\n"
-            f"- Continúa dinamizando la conversación cuando el chat entre en pausas prolongadas.\n"
-            f"- Fomenta momentos de opinión directa donde los espectadores puedan comentar sus preferencias.\n"
+            f"- Cuando te quedes en blanco, retoma lo último que estabas contando o una anécdota relacionada.\n"
+            f"- Revisa el CSV de revisión para marcar qué sugerencias te sirvieron de verdad.\n"
         )
 
         return {
@@ -141,14 +147,14 @@ class PostStreamService:
                 **metrics
             },
             "consejos_retencion": [
-                "Aprovecha los momentos de carga o pausas de juego para lanzar preguntas abiertas.",
-                "Haz pausas intencionales tras hacer una pregunta para dar tiempo al delay del chat.",
-                "Mantén el monólogo fluido incluso cuando sientas que nadie responde de inmediato."
+                "Aprovecha las pantallas de carga para contar qué planeas hacer a continuación.",
+                "Ten a mano dos o tres temas relacionados con el juego o la categoría del directo.",
+                "Mantén el monólogo fluido aunque el chat esté en silencio: hablas para quien llegue."
             ],
             "areas_mejora": [
                 "Reducir los periodos de silencio prolongado a menos de 20 segundos.",
-                "Revisar el umbral del micrófono para asegurar que el VAD no registre ruido como voz.",
-                "Integrar más trivias o dilemas durante los picos de espectadores."
+                "Comprobar en el panel que el detector de voz es Silero y no el respaldo RMS.",
+                "Revisar en el CSV qué tipo de sugerencia resultó más útil."
             ],
             "markdown_completo": markdown
         }

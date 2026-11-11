@@ -1,7 +1,7 @@
 """Configuration, AI provider queue and Audio Devices API routes."""
 
 import asyncio
-from typing import Optional, List, Dict, Any
+from typing import Literal, Optional, List, Dict, Any
 from pydantic import BaseModel, Field, field_validator
 from fastapi import APIRouter, Request, HTTPException
 
@@ -14,6 +14,7 @@ from app.db.crud import (
     update_provider_config,
 )
 from app.services.audio_service import get_input_devices, is_audio_backend_available, PORTAUDIO_HELP
+from app.core.privacy import DATA_NEVER_SENT, DATA_SENT_TO_PROVIDER
 from app.core.logging_config import logger
 
 router = APIRouter(prefix="/api/config", tags=["Configuration"])
@@ -32,7 +33,7 @@ def _provider_lock(request: Request) -> asyncio.Lock:
 
 
 # Campos que nunca se devuelven al navegador
-SECRET_FIELDS = {"api_key"}
+SECRET_FIELDS = {"api_key", "sal_seudonimo"}
 
 
 def _public_config(config) -> Dict[str, Any]:
@@ -66,6 +67,15 @@ class UpdateConfigRequest(BaseModel):
     categoria_stream: Optional[str] = None
     auto_finalizar_stream: Optional[bool] = None
     sonido_notificacion: Optional[bool] = None
+    titulo_stream: Optional[str] = Field(None, max_length=200)
+    detector_voz: Optional[Literal["silero", "rms"]] = None
+    vad_respaldo_rms: Optional[bool] = None
+    whisper_modelo: Optional[Literal["base", "small"]] = None
+    buffer_transcripcion_segundos: Optional[int] = Field(None, ge=30, le=900)
+    chat_contexto_n: Optional[int] = Field(None, ge=0, le=50)
+    llm_temperatura: Optional[float] = Field(None, ge=0.0, le=2.0)
+    llm_max_tokens: Optional[int] = Field(None, ge=32, le=4096)
+    llm_un_solo_proveedor: Optional[bool] = None
 
     @field_validator("api_key")
     @classmethod
@@ -161,11 +171,33 @@ async def update_configuration(payload: UpdateConfigRequest, request: Request):
         if not state.set_suggestion_context(updated_config.categoria_stream, updated_config.idioma) and changed:
             state.clear_suggestion_buffer()
 
+    # 2b. Parámetros de generación y contexto
+    llm_service = getattr(request.app.state, "llm_service", None)
+    if llm_service is not None:
+        llm_service.apply_generation_settings(
+            single_provider=updated_config.llm_un_solo_proveedor,
+            temperature=updated_config.llm_temperatura,
+            max_tokens=updated_config.llm_max_tokens,
+        )
+    if state is not None:
+        state.stream_title = updated_config.titulo_stream or ""
+        state.transcript_buffer_seconds = float(updated_config.buffer_transcripcion_segundos)
+        if not state.is_session_active:
+            state.silence_threshold_seconds = float(updated_config.tiempo_inactividad_voz)
+    pipeline = getattr(request.app.state, "speech_pipeline", None)
+    if pipeline is not None and not (state is not None and state.is_session_active):
+        # El detector y el modelo se fijan al iniciar cada sesión (quedan registrados en ella)
+        pipeline.vad.requested = updated_config.detector_voz
+        pipeline.vad.allow_rms_fallback = updated_config.vad_respaldo_rms
+        pipeline.transcriber.set_model_size(updated_config.whisper_modelo)
+
     # 3. Sincronizar dispositivo y umbral de audio si cambiaron
     if hasattr(request.app.state, "audio_service"):
         audio_service = request.app.state.audio_service
         if "umbral_ruido" in updates:
             audio_service.noise_threshold = updates["umbral_ruido"]
+            if pipeline is not None:
+                pipeline.vad.rms_threshold = updates["umbral_ruido"]
         if "audio_device_id" in updates and audio_service.is_running:
             await audio_service.start(
                 device_id=updates["audio_device_id"],
@@ -242,6 +274,23 @@ async def test_provider(provider_id: str, request: Request):
     return {**result, **_providers_payload(request)}
 
 
+@router.get("/privacy")
+async def privacy_summary(request: Request):
+    """Qué se envía al proveedor de IA en cada disparo y qué no sale nunca del equipo."""
+    llm_service = request.app.state.llm_service
+    primary = llm_service.primary_provider()
+    return {
+        "proveedor": PROVIDERS[primary.id].nombre if primary else None,
+        "modelo": primary.model if primary else None,
+        "se_envia": DATA_SENT_TO_PROVIDER,
+        "nunca_se_envia": DATA_NEVER_SENT,
+        "recomendacion": (
+            "Si usas Groq, activa Zero Data Retention en la consola de Groq (Settings → Data Controls) "
+            "para que no conserve las peticiones."
+        ),
+    }
+
+
 @router.get("/audio-devices")
 async def list_audio_devices():
     """Enumera todos los micrófonos físicos y virtuales detectados por el sistema."""
@@ -262,15 +311,14 @@ async def calculate_fuel_meter(request: Request):
     pausa solo a ese proveedor. Con todos en pausa sigue funcionando con caché y semilla.
     """
     config = await get_user_config()
-    chat_sec = config.tiempo_inactividad_chat
     voice_sec = config.tiempo_inactividad_voz
     cooldown_sec = config.cooldown_segundos
 
-    intervalo_minimo_segundos = max(chat_sec, voice_sec) + cooldown_sec
+    # Una llamada por disparo; entre disparos pasan como mínimo el cooldown y el umbral de silencio
+    intervalo_minimo_segundos = max(voice_sec, cooldown_sec)
     disparos_por_hora_max = 3600 / max(intervalo_minimo_segundos, 15)
-    # Cada llamada a la IA trae un lote de ~10 sugerencias (5 anclas + 5 rompehielos)
-    factor_lote = 10
-    llamadas_por_hora = round(disparos_por_hora_max / factor_lote, 2)
+    factor_lote = 1
+    llamadas_por_hora = round(disparos_por_hora_max, 2)
 
     state = getattr(request.app.state, "manager", None)
     buffer_counts = state.get_buffer_counts() if state else {"ancla_narrativa": 0, "rompehielos": 0}

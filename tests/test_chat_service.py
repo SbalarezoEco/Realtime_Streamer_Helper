@@ -60,7 +60,9 @@ async def test_chat_service_ingestion_and_conditional_persistence():
         # Debe estar en la ventana en memoria
         context = await state.get_recent_chat_context()
         assert len(context) >= 1
-        assert context[-1]["autor"] == "Viewer_1"
+        # El autor se guarda con seudónimo, nunca con el nombre visible
+        assert context[-1]["autor"].startswith("esp_")
+        assert context[-1]["autor"] != "Viewer_1"
 
         # NO debe haberse guardado en SQLite porque no había sesión activa
         db_count = await get_chat_message_count("sin_sesion", TEST_CHAT_DB)
@@ -81,8 +83,7 @@ async def test_chat_service_ingestion_and_conditional_persistence():
             await service.stop()
 
             # Verificar que save_chat_message fue invocado con la sesión activa
-            mock_save.assert_called_with(
-                sesion_id="sesion_activa_001",
-                autor="Viewer_2",
-                texto="Mensaje durante transmisión oficial"
-            )
+            kwargs = mock_save.call_args.kwargs
+            assert kwargs["sesion_id"] == "sesion_activa_001"
+            assert kwargs["texto"] == "Mensaje durante transmisión oficial"
+            assert kwargs["autor"].startswith("esp_") and kwargs["autor"] != "Viewer_2"

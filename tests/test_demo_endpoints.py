@@ -25,7 +25,8 @@ async def test_demo_simulate_chat_endpoint():
 
         # Verificar que el mensaje está presente en el sliding window
         window = app.state.manager.get_sliding_window()
-        assert any(m["autor"] == "GamerTester" for m in window)
+        assert any(m["texto"] == payload["text"] and m["autor"].startswith("esp_") for m in window)
+        assert not any(m["autor"] == "GamerTester" for m in window)
 
 
 @pytest.mark.asyncio

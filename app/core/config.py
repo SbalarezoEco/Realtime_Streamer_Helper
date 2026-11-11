@@ -42,14 +42,14 @@ class Settings(BaseSettings):
     groq_api_key: str = Field(default="", description="API Key de Groq")
     openai_api_key: str = Field(default="", description="API Key de OpenAI (ChatGPT)")
 
-    # Parámetros por defecto para el Gatillo Dual (en segundos)
+    # Gatillo (en segundos). Solo el silencio de VOZ del creador dispara; el chat es contexto.
     default_chat_inactivity_seconds: int = Field(
         default=45, ge=5, le=3600,
-        description="Tiempo mínimo de inactividad de chat antes de sugerir"
+        description="(Solo informativo) segundos sin chat que el panel muestra como 'chat en calma'"
     )
     default_voice_inactivity_seconds: int = Field(
         default=15, ge=3, le=600,
-        description="Tiempo mínimo de silencio del streamer antes de sugerir"
+        description="Umbral de silencio de voz del creador antes de sugerir"
     )
     default_cooldown_seconds: int = Field(
         default=75, ge=10, le=1800,
@@ -69,6 +69,35 @@ class Settings(BaseSettings):
         default=0.015, ge=0.0001, le=1.0,
         description="Umbral RMS de energía para distinguir voz de silencio/ruido ambiente"
     )
+
+    # Detección de voz: "silero" (VAD de faster-whisper) o "rms" (energía, respaldo)
+    default_voice_detector: Literal["silero", "rms"] = Field(
+        default="silero", description="Detector de voz para el gatillo"
+    )
+    default_vad_rms_fallback: bool = Field(
+        default=True, description="Si Silero no carga, usar RMS como respaldo (queda registrado)"
+    )
+
+    # Transcripción local con faster-whisper (el audio nunca sale del equipo ni se guarda)
+    default_whisper_model: Literal["base", "small"] = Field(default="base", description="Modelo de faster-whisper")
+    whisper_device: str = Field(default="cpu", description="Dispositivo de inferencia de faster-whisper")
+    whisper_compute_type: str = Field(default="int8", description="Precisión de faster-whisper")
+    whisper_language: str = Field(default="es", description="Idioma fijo de la transcripción")
+    default_transcript_buffer_seconds: int = Field(
+        default=150, ge=30, le=900, description="Segundos de transcripción reciente que se envían como contexto"
+    )
+
+    # Contexto y proveedor de IA
+    default_chat_context_messages: int = Field(default=10, ge=0, le=50, description="Últimos N mensajes del chat")
+    default_llm_temperature: float = Field(default=0.7, ge=0.0, le=2.0)
+    default_llm_max_tokens: int = Field(default=300, ge=32, le=4096)
+    default_llm_single_provider: bool = Field(
+        default=True, description="Piloto: un solo proveedor y modelo (sin saltar a otros proveedores)"
+    )
+
+    # Registro del estudio
+    resource_sample_seconds: int = Field(default=30, ge=5, le=600, description="Intervalo de muestreo de CPU/RAM")
+    exports_dir: str = Field(default="exports", description="Carpeta local de exportaciones por sesión")
 
     # YouTube / OBS
     default_youtube_url: str = Field(default="", description="URL o Video ID inicial de YouTube")

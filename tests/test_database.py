@@ -131,7 +131,7 @@ async def test_suggestion_and_validation_workflow():
         sugerencia_id=sug_id,
         texto_transcrito="Oigan chicos, ¿cuál es su juego favorito de todos los tiempos?",
         score_similitud=0.88,
-        estado="Aceptada",
+        estado="Correspondencia alta",
         db_path=TEST_DB
     )
     assert val_id > 0
@@ -139,13 +139,13 @@ async def test_suggestion_and_validation_workflow():
     # Consultar validación
     val = await get_validation_by_suggestion_id(sug_id, TEST_DB)
     assert val is not None
-    assert val.estado == "Aceptada"
+    assert val.estado == "Correspondencia alta"
     assert val.score_similitud == 0.88
 
     # Verificar métricas de sesión
     metrics = await get_session_metrics(session_id, TEST_DB)
     assert metrics["total_sugerencias"] == 1
-    assert metrics["total_aceptadas"] == 1
-    assert metrics["total_ignoradas"] == 0
-    assert metrics["tasa_aceptacion_pct"] == 100.0
+    assert metrics["total_correspondencia_alta"] == 1
+    assert metrics["total_correspondencia_baja"] == 0
+    assert metrics["correspondencia_estimada_alta_pct"] == 100.0
     assert metrics["total_tokens"] == 42

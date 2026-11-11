@@ -1,117 +1,127 @@
-# Especificación Maestra de Arquitectura: Realtime Streamer Helper
+# Especificación de Arquitectura: Realtime Streamer Helper
 
-Esta especificación formaliza todas las decisiones de diseño arquitectónico y funcional validadas tras la sesión de refinamiento exhaustivo (`/grill-me`).
-
----
-
-## 1. Principios de Diseño del Sistema
-
-1. **Cero Costos Operativos (100% Free-Tier):**
-   - El sistema opera sin requerir cuentas de pago ni tarjetas de crédito.
-   - Chat de YouTube capturado en vivo sin consumir cuotas de YouTube Data v3 API.
-   - IA en la nube mediante **Google Gemini Free Tier** (con modelo Flash ultra-rápido).
-   - Inferencia local (Whisper y MiniLM) optimizada para CPU sin requerir tarjeta gráfica dedicada.
-2. **Impacto Mínimo en Recursos de Transmisión:**
-   - La aplicación no compite con el codificador de OBS (NVENC/x264) ni con los videojuegos en ejecución.
-   - Silencio monitoreado mediante VAD/RMS ultraligero (<0.5% CPU).
-3. **Resiliencia y Asincronía Total:**
-   - FastAPI como núcleo reactivo. Cero bloqueos en el Event Loop. Toda inferencia de CPU offloadeada a hilos secundarios.
+Versión alineada con la redefinición del trabajo de titulación (piloto A/B con microstreamers
+hispanohablantes de YouTube Live, de 0 a unos 10 espectadores simultáneos).
 
 ---
 
-## 2. Decisiones de Arquitectura Refinadas
+## 1. Objetivo y alcance
 
-### 2.1 Conexión con YouTube Live y Detección de Chat
-- **Método Primario:** Ingreso de URL o Video ID en el Dashboard `/config`. Procesamiento directo con `pytchat` en streaming asíncrono.
-- **Método Secundario (Opcional):** Integración local con OBS WebSocket para autodetectar la sesión activa de streaming si OBS está en vivo.
-
-### 2.2 Estrategia Acústica y Modos de Inferencia
-El panel `/config` ofrece un selector de modo:
-- **Modo Rendimiento Máximo (Predeterminado):**
-  - VAD/RMS continuo mide energía del micrófono en bloques pequeños (<0.5% CPU).
-  - Si el nivel supera el umbral de ruido, actualiza la marca de tiempo de "Voz activa" sin transcribir.
-  - Whisper (`faster-whisper` en `int8`) se activa **únicamente** en la ventana de 30 segundos tras emitir una sugerencia para validar si fue aceptada.
-- **Modo Transcripción Total:**
-  - Whisper transcribe de forma continua en chunks periódicos (5-10 s) para almacenar el log completo de todo lo hablado en la transmisión.
-
-### 2.3 Selección de Micrófono y Calibración
-- Enumeración de todos los dispositivos de audio disponibles (`sounddevice`).
-- Selector de dispositivo en `/config` compatible con micrófonos dedicados (USB, interfaces físicas y cables virtuales como Voicemeeter o Wave Link).
-- **VU-Meter en vivo:** Barra gráfica interactiva en el panel para visualizar el nivel de ganancia del micrófono en tiempo real y ajustar el umbral de silencio numéricamente.
-
-### 2.4 Gatillo Dual (Dual Trigger), Anti-Spam y Retroceso Inteligente
-- Evalúa:
-  $$\Delta t_{\text{chat}} \ge T_{\text{inactividad\_chat}} \quad \land \quad \Delta t_{\text{voz}} \ge T_{\text{inactividad\_voz}}$$
-- **Cooldown:** Tiempo mínimo de espera entre sugerencias (configurable, 60s - 90s).
-- **Retroceso Inteligente (Smart Backoff):** Si el streamer ignora 3 sugerencias consecutivas, el sistema pausa o duplica el tiempo de espera para evitar spam visual y cuidar los tokens de Gemini.
-- **Gatillo Manual:** Botón "Generar sugerencia ahora" en el Dashboard para forzar una sugerencia a demanda.
-
-### 2.5 Widget de OBS Studio (`/widget`)
-- Fuente de navegador (`Browser Source`) con fondo transparente (`background: transparent`).
-- Tipografía de alta legibilidad con borde/sombra pronunciada contra fondos claros y oscuros.
-- Desaparición automática animada tras 15 segundos.
-- **Chime auditivo opcional:** Sonido sutil configurable y muteable emitido por el widget para avisar al streamer de una sugerencia entrante.
-- **Botón "Probar Widget":** En `/config` para emitir una sugerencia simulada y ajustar el posicionamiento en OBS Studio.
-
-### 2.6 Ciclo de Vida de Sesión y Análisis Post-Stream
-- Controles de sesión explícitos: `Iniciar Asistencia` y `Finalizar y Analizar`.
-- Toggle opcional: `Auto-detectar fin de stream vía YouTube/OBS para finalizar sesión automáticamente`.
-- Al finalizar, `/analisis-post-stream` consulta la base de datos de la sesión y ejecuta una llamada analítica a Gemini para generar:
-  - Resumen ejecutivo de la transmisión.
-  - Tasa de efectividad de las sugerencias (Aceptadas vs Ignoradas).
-  - Puntos de retención e ideas de mejora para el próximo stream.
-  - Visualización en dashboard interactivo con botón de exportación a Markdown/JSON.
-
-### 2.7 Soporte Multi-idioma
-- Selector de idioma en `/config` (Español predeterminado, Inglés, etc.).
-- Sincroniza el system prompt de Gemini y el decodificador de idioma de Whisper.
+- El sistema apoya al **creador cuando se queda sin qué decir**. No busca aumentar la interacción
+  del chat ni convertir espectadores pasivos en activos.
+- **Fuente principal** de las sugerencias: lo que dice el creador durante la transmisión
+  (transcripción local), más la categoría y el título del stream.
+- **Fuente complementaria:** el chat de YouTube Live, si hay mensajes. El sistema funciona igual
+  con el chat vacío o caído.
+- **Nada se publica en el chat:** las sugerencias solo las ve el creador (widget de OBS o panel).
 
 ---
 
-## 3. Modelo de Datos (SQLite)
+## 2. Principios de diseño
 
-```mermaid
-erDiagram
-    Configuracion_Usuario {
-        int id PK
-        string api_key
-        int tiempo_inactividad_chat
-        int tiempo_inactividad_voz
-        string modelo_llm
-        string modo_audio
-        string audio_device_id
-        float umbral_ruido
-        int cooldown_segundos
-        string idioma
-        boolean auto_finalizar_stream
-        boolean sonido_notificacion
-    }
+1. **El audio no sale del equipo.** La transcripción se hace en local con `faster-whisper`
+   (CTranslate2, `int8` en CPU). No hay reconocedores en la nube en el código.
+2. **Minimización de datos.** El audio crudo vive solo en memoria y se descarta tras transcribirlo.
+   Se guardan segmentos de texto con marca de tiempo, en SQLite local.
+3. **Impacto bajo en la transmisión.** Una sola inferencia de Whisper a la vez, en un hilo aparte;
+   se registra el tiempo de cada transcripción y el uso de CPU/RAM del proceso.
+4. **Asincronía.** FastAPI + `asyncio`; toda inferencia en CPU se delega con `asyncio.to_thread`.
+5. **Resiliencia.** Si el proveedor de IA falla, hay respaldo local (caché y banco semilla);
+   si el chat falla, el sistema sigue sin chat.
 
-    Log_Chat {
-        int id PK
-        string sesion_id
-        datetime timestamp
-        string autor
-        string texto
-    }
+---
 
-    Registro_Sugerencias_LLM {
-        int id PK
-        string sesion_id
-        datetime timestamp
-        int espectadores
-        string texto_sugerencia
-        int tokens_usados
-        string tipo_sugerencia
-    }
+## 3. Flujo en vivo
 
-    Validacion_Desempeno_IA {
-        int id PK
-        int sugerencia_id FK
-        string texto_transcrito
-        float score_similitud
-        string estado
-    }
-
-    Registro_Sugerencias_LLM ||--o| Validacion_Desempeno_IA : valida
 ```
+Micrófono (sounddevice, solo RAM)
+   └─► SpeechPipeline (cada ~0,25 s)
+         ├─ VAD Silero (faster_whisper.vad) ──► AppStateManager.mark_voice()
+         │                                      └─ periodos de silencio de voz (≥ umbral)
+         └─ segmentos de voz ──► faster-whisper local (es) ──► búfer de transcripción (2–3 min)
+                                                             └─ Transcripcion_Segmentos (texto)
+TriggerService (cada 1 s)
+   ├─ guarda periodos de silencio (condiciones A y B)
+   └─ condición B y silencio de voz ≥ umbral y cooldown cumplido
+         └─ LLMService.generate_contextual_suggestion()  (1 llamada por disparo)
+               contexto: transcripción reciente + últimos N mensajes del chat (seudónimos,
+               sin los del creador) + categoría + título + «no repetir» (últimas 3)
+         └─ si falla: caché de sugerencias LLM anteriores → banco semilla
+         └─ Registro_Sugerencias_LLM (fuente, marcas de tiempo, umbrales, contexto)
+         └─ /ws/widget ─► widget OBS ─► confirma «visible» ─► t_visible
+ValidatorService (30 s después): correspondencia estimada (léxica) con lo que dijo el creador
+```
+
+### 3.1 Detección de voz (2.2)
+- **Silero VAD** (incluido en `faster-whisper`, ONNX en CPU): distingue voz humana de música,
+  sonido del juego o ruido. Es el detector por defecto.
+- **RMS** (energía) queda como respaldo configurable (`vad_respaldo_rms`) o como detector elegido.
+  El detector realmente usado (`silero`, `rms` o `rms_respaldo`) se guarda en la sesión y en cada
+  periodo de silencio.
+
+### 3.2 Gatillo (2.3)
+- Condición: `silencio_de_voz ≥ umbral` **y** `cooldown` cumplido. El chat no es condición.
+- Condición A: modo registro (detecta y guarda silencios y chat; no genera ni muestra nada).
+- Sin retroceso automático: el cooldown aplicado es siempre el configurado y registrado.
+- Los espectadores (`viewer_service`) son solo informativos; no deciden el tipo de sugerencia.
+
+### 3.3 Proveedores de IA (2.5)
+- Capa con interfaz común `LLMProvider` (`generate`, `check`) en `app/services/llm_providers.py`:
+  `OpenAICompatibleProvider` (Groq y OpenAI), `GeminiProvider`, `AnthropicProvider`.
+- **Groq** es el proveedor por defecto y el del piloto (`llama-3.3-70b-versatile`).
+- Configurables: proveedor (orden de la lista), modelo, clave, temperatura y máximo de tokens.
+- **Modo piloto** (`llm_un_solo_proveedor`, activo por defecto): se usa solo el primer proveedor
+  activo con clave; si falla o está en pausa no se salta a otro proveedor, se usa el respaldo local.
+- Errores (429, 5xx, red, clave…) pausan al proveedor según el motivo (circuit breaker por
+  proveedor, pausas persistidas en SQLite). El informe post-stream usa la misma capa.
+
+### 3.4 Chat (2.6)
+- `pytchat` (biblioteca no oficial; repositorio archivado desde 2022). Estado `chat_ok`,
+  `chat_caido`, `sin_chat` visible en el panel y guardado en la sesión, con el número de caídas.
+- Autores con seudónimo `esp_` + HMAC-SHA256(sal local, nombre). La sal se crea una vez y no se
+  expone por la API. Los mensajes del creador (`isChatOwner`) se excluyen del contexto y del registro.
+
+### 3.5 Correspondencia estimada (2.8)
+- `LLMService.compute_estimated_correspondence`: medida **léxica** (SequenceMatcher, Jaccard de
+  palabras, trigramas). Estados `Correspondencia alta` / `Correspondencia baja`.
+- No mide uso. El uso real se mide con la revisión del creador (CSV de revisión).
+
+---
+
+## 4. Registro para el estudio (2.7)
+
+- `Sesiones.condicion` = `A` o `B`, con la configuración vigente al iniciar (umbral, cooldown,
+  detector, modelo Whisper, búfer, N de chat, proveedor, modelo, temperatura, máx. tokens).
+- Por sugerencia (B): `t_inicio_silencio`, `t_gatillo`, `t_solicitud_llm`, `t_respuesta_llm`,
+  `t_emitida`, `t_visible` (confirmación del widget), proveedor, modelo, fuente, tokens,
+  umbrales, palabras de transcripción, mensajes del chat en el contexto y texto.
+- Por sesión (A y B): duración, periodos de silencio de voz, mensajes del chat y autores únicos.
+- Al cerrar: `exports/<sesion>/<sesion>.json`, `<sesion>_sugerencias.csv` y, en B,
+  `<sesion>_revision.csv` con columnas vacías `utilidad_1a5` y `uso_usada_adaptada_no_usada`.
+
+---
+
+## 5. Modelo de datos (SQLite)
+
+| Tabla | Contenido |
+| :--- | :--- |
+| `Configuracion_Usuario` | Umbral de silencio (`tiempo_inactividad_voz`), cooldown, detector, Whisper, búfer, N de chat, temperatura, máx. tokens, modo piloto, título, categoría, sal de seudónimos |
+| `Proveedores_IA` | Orden, clave, modelo, interruptor y pausa de cada proveedor |
+| `Sesiones` | Condición A/B, inicio, fin, duración, parámetros vigentes, estado del chat |
+| `Transcripcion_Segmentos` | Texto transcrito con marca de tiempo y tiempo de transcripción (sin audio) |
+| `Periodos_Silencio` | Inicio, fin, duración, detector y umbral de cada silencio de voz ≥ umbral |
+| `Metricas_Recursos` | CPU (%) y RAM (MB) del proceso cada `resource_sample_seconds` |
+| `Log_Chat` | Mensajes del chat con autor seudonimizado |
+| `Registro_Sugerencias_LLM` | Sugerencias con fuente, proveedor, modelo, tokens y marcas de tiempo |
+| `Validacion_Desempeno_IA` | Correspondencia estimada de cada sugerencia |
+| `Sugerencias_Cache_Local` | Banco semilla y sugerencias anteriores del LLM (respaldo) |
+
+---
+
+## 6. Privacidad (2.9)
+
+- Al proveedor solo se envían: transcripción reciente (texto), últimos mensajes del chat con
+  seudónimo, categoría, título y las últimas 3 sugerencias. Se muestra en `/config` (tarjeta
+  «Privacidad») y en `GET /api/config/privacy`.
+- `DELETE /api/stream/session/{id}` (botón «Borrar datos») elimina la sesión de SQLite y sus exportaciones.
+- Recomendación: activar **Zero Data Retention** en Groq (Settings → Data Controls).

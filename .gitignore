@@ -74,3 +74,4 @@ RULES.md
 .agents/
 .gemini/
 .mcp.json
+exports/

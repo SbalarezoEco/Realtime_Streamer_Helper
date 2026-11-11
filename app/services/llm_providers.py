@@ -1,4 +1,4 @@
-"""Llamadas HTTP a Gemini, Claude, Groq y ChatGPT con clasificación uniforme de errores.
+"""Capa de proveedores de IA con interfaz común (Groq por defecto; Gemini, OpenAI y Anthropic opcionales).
 
 Todas las llamadas usan httpx asíncrono con tiempo máximo propio, así que nunca bloquean el
 bucle de eventos ni el widget de OBS. Cada fallo se traduce a un `ProviderError` con:
@@ -273,27 +273,91 @@ async def _get(client: httpx.AsyncClient, provider_id: str, url: str, headers: D
     return data if isinstance(data, dict) else {}
 
 
-# --------------------------------------------------------------------------- generación
-async def generate(
-    client: httpx.AsyncClient,
-    provider_id: str,
-    api_key: str,
-    model: str,
-    system: str,
-    prompt: str,
-    *,
-    json_mode: bool = True,
-    max_tokens: int = 2048,
-    timeout: float = 20.0,
-) -> ProviderReply:
-    """Una sola petición de texto al proveedor. Lanza ProviderError si falla."""
-    if provider_id == "gemini":
-        generation_config: Dict[str, Any] = {"temperature": 0.8, "maxOutputTokens": max(max_tokens, 1024)}
+# --------------------------------------------------------------------------- interfaz común
+class LLMProvider:
+    """Interfaz común de proveedores. Cada uno traduce `generate` y `check` a su API REST.
+
+    Todos reciben el mismo cliente httpx (inyectable en pruebas) y lanzan `ProviderError`
+    clasificado, así el enrutador aplica las mismas pausas (circuit breaker por proveedor).
+    """
+
+    id: str = ""
+
+    async def generate(
+        self, client: httpx.AsyncClient, api_key: str, model: str, system: str, prompt: str, *,
+        json_mode: bool = True, max_tokens: int = 300, temperature: float = 0.7, timeout: float = 20.0,
+    ) -> ProviderReply:
+        raise NotImplementedError
+
+    async def check(self, client: httpx.AsyncClient, api_key: str, model: str, timeout: float = 10.0) -> None:
+        raise NotImplementedError
+
+
+class OpenAICompatibleProvider(LLMProvider):
+    """Chat Completions (OpenAI y Groq, cuya API es compatible con OpenAI)."""
+
+    def __init__(self, provider_id: str, base_url: str):
+        self.id = provider_id
+        self.base_url = base_url
+
+    def _payload(self, model: str, system: str, prompt: str, json_mode: bool,
+                 max_tokens: int, temperature: float) -> Dict[str, Any]:
+        payload: Dict[str, Any] = {
+            "model": model,
+            "messages": [
+                {"role": "system", "content": system},
+                {"role": "user", "content": prompt},
+            ],
+            "max_completion_tokens": int(max_tokens),
+        }
+        if json_mode:
+            payload["response_format"] = {"type": "json_object"}
+        if self.id == "groq":
+            payload["temperature"] = float(temperature)
+            if model.startswith("openai/gpt-oss"):
+                # Modelos con razonamiento: el razonamiento cuenta en max_completion_tokens
+                payload["reasoning_effort"] = "low"
+                payload["max_completion_tokens"] = int(max_tokens) + 512
+        elif self.id == "openai":
+            # Los modelos GPT-5 razonan antes de responder y solo aceptan la temperatura por defecto
+            payload["max_completion_tokens"] = max(int(max_tokens), 2048)
+        return payload
+
+    async def generate(self, client, api_key, model, system, prompt, *, json_mode=True, max_tokens=300,
+                       temperature=0.7, timeout=20.0) -> ProviderReply:
+        data = await _post(
+            client, self.id, f"{self.base_url}/chat/completions",
+            {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+            self._payload(model, system, prompt, json_mode, max_tokens, temperature), api_key, timeout,
+        )
+        choices = data.get("choices") or []
+        if not choices:
+            raise ProviderError(RESPUESTA_INVALIDA, "respuesta sin 'choices'")
+        text = ((choices[0] or {}).get("message") or {}).get("content") or ""
+        tokens = int((data.get("usage") or {}).get("total_tokens") or 0)
+        return _reply(text, tokens)
+
+    async def check(self, client, api_key, model, timeout=10.0) -> None:
+        data = await _get(client, self.id, f"{self.base_url}/models",
+                          {"Authorization": f"Bearer {api_key}"}, api_key, timeout)
+        available: List[str] = [str(m.get("id")) for m in data.get("data") or [] if isinstance(m, dict)]
+        if available and model not in available:
+            raise ProviderError(MODELO, f"la clave funciona, pero el modelo {model} no está disponible en tu cuenta")
+
+
+class GeminiProvider(LLMProvider):
+    id = "gemini"
+
+    async def generate(self, client, api_key, model, system, prompt, *, json_mode=True, max_tokens=300,
+                       temperature=0.7, timeout=20.0) -> ProviderReply:
+        # Los modelos Gemini con «thinking» gastan tokens antes del texto: margen mínimo de 1024
+        generation_config: Dict[str, Any] = {
+            "temperature": float(temperature), "maxOutputTokens": max(int(max_tokens), 1024),
+        }
         if json_mode:
             generation_config["responseMimeType"] = "application/json"
         data = await _post(
-            client, provider_id,
-            f"{GEMINI_BASE}/models/{model}:generateContent",
+            client, self.id, f"{GEMINI_BASE}/models/{model}:generateContent",
             {"x-goog-api-key": api_key, "Content-Type": "application/json"},
             {
                 "systemInstruction": {"parts": [{"text": system}]},
@@ -309,15 +373,24 @@ async def generate(
         parts = ((candidates[0] or {}).get("content") or {}).get("parts") or []
         text = "".join(p.get("text", "") for p in parts if isinstance(p, dict) and not p.get("thought"))
         tokens = int((data.get("usageMetadata") or {}).get("totalTokenCount") or 0)
+        return _reply(text, tokens)
 
-    elif provider_id == "claude":
+    async def check(self, client, api_key, model, timeout=10.0) -> None:
+        await _get(client, self.id, f"{GEMINI_BASE}/models/{model}", {"x-goog-api-key": api_key}, api_key, timeout)
+
+
+class AnthropicProvider(LLMProvider):
+    id = "claude"
+
+    async def generate(self, client, api_key, model, system, prompt, *, json_mode=True, max_tokens=300,
+                       temperature=0.7, timeout=20.0) -> ProviderReply:
         data = await _post(
-            client, provider_id,
-            f"{ANTHROPIC_BASE}/messages",
+            client, self.id, f"{ANTHROPIC_BASE}/messages",
             {"x-api-key": api_key, "anthropic-version": ANTHROPIC_VERSION, "content-type": "application/json"},
             {
                 "model": model,
-                "max_tokens": max_tokens,
+                "max_tokens": int(max_tokens),
+                "temperature": min(float(temperature), 1.0),
                 "system": system,
                 "messages": [{"role": "user", "content": prompt}],
             },
@@ -327,39 +400,54 @@ async def generate(
         text = "".join(b.get("text", "") for b in blocks if isinstance(b, dict) and b.get("type") == "text")
         usage = data.get("usage") or {}
         tokens = int((usage.get("input_tokens") or 0) + (usage.get("output_tokens") or 0))
+        return _reply(text, tokens)
 
-    elif provider_id in ("openai", "groq"):
-        base = OPENAI_BASE if provider_id == "openai" else GROQ_BASE
-        payload: Dict[str, Any] = {
-            "model": model,
-            "messages": [
-                {"role": "system", "content": system},
-                {"role": "user", "content": prompt},
-            ],
-        }
-        if json_mode:
-            payload["response_format"] = {"type": "json_object"}
-        if provider_id == "groq":
-            payload["temperature"] = 0.8
-            payload["max_completion_tokens"] = max(max_tokens, 1024)
-        data = await _post(
-            client, provider_id,
-            f"{base}/chat/completions",
-            {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
-            payload, api_key, timeout,
-        )
-        choices = data.get("choices") or []
-        if not choices:
-            raise ProviderError(RESPUESTA_INVALIDA, "respuesta sin 'choices'")
-        text = ((choices[0] or {}).get("message") or {}).get("content") or ""
-        tokens = int((data.get("usage") or {}).get("total_tokens") or 0)
-    else:
-        raise ProviderError(RECHAZADA, f"proveedor desconocido: {provider_id}")
+    async def check(self, client, api_key, model, timeout=10.0) -> None:
+        await _get(client, self.id, f"{ANTHROPIC_BASE}/models/{model}",
+                   {"x-api-key": api_key, "anthropic-version": ANTHROPIC_VERSION}, api_key, timeout)
 
+
+def _reply(text: str, tokens: int) -> ProviderReply:
     text = (text or "").strip()
     if not text:
         raise ProviderError(RESPUESTA_INVALIDA, "respuesta vacía")
     return ProviderReply(text=text, tokens=tokens)
+
+
+PROVIDER_REGISTRY: Dict[str, LLMProvider] = {
+    "groq": OpenAICompatibleProvider("groq", GROQ_BASE),
+    "openai": OpenAICompatibleProvider("openai", OPENAI_BASE),
+    "gemini": GeminiProvider(),
+    "claude": AnthropicProvider(),
+}
+
+
+def get_provider(provider_id: str) -> LLMProvider:
+    provider = PROVIDER_REGISTRY.get(provider_id)
+    if provider is None:
+        raise ProviderError(RECHAZADA, f"proveedor desconocido: {provider_id}")
+    return provider
+
+
+# --------------------------------------------------------------------------- funciones de módulo
+async def generate(
+    client: httpx.AsyncClient,
+    provider_id: str,
+    api_key: str,
+    model: str,
+    system: str,
+    prompt: str,
+    *,
+    json_mode: bool = True,
+    max_tokens: int = 300,
+    temperature: float = 0.7,
+    timeout: float = 20.0,
+) -> ProviderReply:
+    """Una sola petición de texto al proveedor. Lanza ProviderError si falla."""
+    return await get_provider(provider_id).generate(
+        client, api_key, model, system, prompt,
+        json_mode=json_mode, max_tokens=max_tokens, temperature=temperature, timeout=timeout,
+    )
 
 
 async def check_key(
@@ -370,20 +458,4 @@ async def check_key(
     timeout: float = 10.0,
 ) -> None:
     """Comprueba clave y modelo consultando la ficha del modelo (no genera texto: no gasta cuota)."""
-    if provider_id == "gemini":
-        await _get(client, provider_id, f"{GEMINI_BASE}/models/{model}",
-                   {"x-goog-api-key": api_key}, api_key, timeout)
-        return
-    if provider_id == "claude":
-        await _get(client, provider_id, f"{ANTHROPIC_BASE}/models/{model}",
-                   {"x-api-key": api_key, "anthropic-version": ANTHROPIC_VERSION}, api_key, timeout)
-        return
-    if provider_id in ("openai", "groq"):
-        base = OPENAI_BASE if provider_id == "openai" else GROQ_BASE
-        data = await _get(client, provider_id, f"{base}/models",
-                          {"Authorization": f"Bearer {api_key}"}, api_key, timeout)
-        available: List[str] = [str(m.get("id")) for m in data.get("data") or [] if isinstance(m, dict)]
-        if available and model not in available:
-            raise ProviderError(MODELO, f"la clave funciona, pero el modelo {model} no está disponible en tu cuenta")
-        return
-    raise ProviderError(RECHAZADA, f"proveedor desconocido: {provider_id}")
+    await get_provider(provider_id).check(client, api_key, model, timeout=timeout)

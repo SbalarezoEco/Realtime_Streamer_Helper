@@ -22,6 +22,9 @@ from app.services.validator_service import ValidatorService
 from app.services.trigger_service import TriggerService
 from app.services.post_stream_service import PostStreamService
 from app.services.viewer_service import ViewerCountService
+from app.services.speech_pipeline import SpeechPipeline
+from app.services.vad_service import VoiceActivityDetector
+from app.services.resource_monitor import ResourceMonitor
 from app.api.websockets import ws_manager
 from app.api.routes_stream import router as stream_router, stream_lifecycle_lock
 from app.api.routes_config import router as config_router
@@ -48,7 +51,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         app.state.audio_service = AudioService(app.state.manager)
 
     if not hasattr(app.state, "whisper_service") or app.state.whisper_service is None:
-        app.state.whisper_service = AcousticTranscriptionService()
+        app.state.whisper_service = _make_transcriber(settings)
 
     if not hasattr(app.state, "llm_service") or app.state.llm_service is None:
         app.state.llm_service = LLMService()
@@ -85,20 +88,18 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     if not hasattr(app.state, "viewer_service") or app.state.viewer_service is None:
         app.state.viewer_service = ViewerCountService(app.state.manager)
 
-    # 4. Cargar mensajes recientes de la última sesión registrada en la ventana deslizante
+    # 4. Parámetros de generación guardados (proveedor único del piloto, temperatura, máx. tokens)
     try:
-        from app.db.crud import get_latest_session_id, get_recent_chat_messages
-        latest_id = await get_latest_session_id(settings.database_path)
-        if latest_id:
-            recent_msgs = await get_recent_chat_messages(latest_id, limit=15, db_path=settings.database_path)
-            for m in recent_msgs:
-                await app.state.manager.add_chat_message(m.autor, m.texto)
-            logger.info(f"Cargados {len(recent_msgs)} mensajes de la sesión '{latest_id}'.")
-    except Exception as seed_err:
-        logger.debug(f"No se pudieron precargar mensajes recientes: {seed_err}")
+        from app.db.crud import get_user_config
+        cfg = await get_user_config()
+        app.state.llm_service.apply_generation_settings(
+            single_provider=cfg.llm_un_solo_proveedor, temperature=cfg.llm_temperatura,
+            max_tokens=cfg.llm_max_tokens,
+        )
+    except Exception as cfg_err:
+        logger.debug(f"No se pudieron aplicar los parámetros de generación: {cfg_err}")
 
-    # 5. El búfer dinámico se llena con IA al iniciar la sesión; mientras tanto (y si no hay IA)
-    #    responden al instante la caché SQLite y el banco semilla.
+    # El contexto del chat es solo el de la sesión en curso: no se precargan sesiones anteriores.
 
     logger.info("Todos los servicios del asistente han sido inyectados en el ciclo de vida.")
 
@@ -108,6 +109,11 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     logger.info("Cerrando Realtime Streamer Helper...")
     if hasattr(app.state, "trigger_service") and app.state.trigger_service.is_running:
         await app.state.trigger_service.stop()
+
+    if getattr(app.state, "speech_pipeline", None) is not None:
+        await app.state.speech_pipeline.stop()
+    if getattr(app.state, "resource_monitor", None) is not None:
+        await app.state.resource_monitor.stop()
 
     if hasattr(app.state, "audio_service") and app.state.audio_service.is_running:
         await app.state.audio_service.stop()
@@ -128,6 +134,15 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         await app.state.manager.stop_session()
 
     logger.info("Recursos liberados correctamente.")
+
+
+def _make_transcriber(settings) -> AcousticTranscriptionService:
+    return AcousticTranscriptionService(
+        model_size=settings.default_whisper_model,
+        device=settings.whisper_device,
+        compute_type=settings.whisper_compute_type,
+        language=settings.whisper_language,
+    )
 
 
 def redact_validation_errors(errors) -> list:
@@ -157,13 +172,27 @@ def create_app() -> FastAPI:
     app.state.manager = AppStateManager()
     app.state.chat_service = YouTubeChatService(app.state.manager)
     app.state.audio_service = AudioService(app.state.manager)
-    app.state.whisper_service = AcousticTranscriptionService()
+    app.state.whisper_service = _make_transcriber(settings)
     app.state.llm_service = LLMService()
+    app.state.speech_pipeline = SpeechPipeline(
+        state_manager=app.state.manager,
+        audio_service=app.state.audio_service,
+        transcriber=app.state.whisper_service,
+        vad=VoiceActivityDetector(
+            detector=settings.default_voice_detector,
+            rms_threshold=settings.default_noise_threshold,
+            allow_rms_fallback=settings.default_vad_rms_fallback,
+        ),
+    )
+    app.state.resource_monitor = ResourceMonitor(
+        app.state.manager, interval_seconds=settings.resource_sample_seconds
+    )
     app.state.validator_service = ValidatorService(
         state_manager=app.state.manager,
         audio_service=app.state.audio_service,
         whisper_service=app.state.whisper_service,
-        llm_service=app.state.llm_service
+        llm_service=app.state.llm_service,
+        speech_pipeline=app.state.speech_pipeline,
     )
     app.state.trigger_service = TriggerService(
         state_manager=app.state.manager,
@@ -222,7 +251,20 @@ def create_app() -> FastAPI:
         await ws_manager.connect_widget(websocket)
         try:
             while True:
-                _ = await websocket.receive_text()
+                raw = await websocket.receive_text()
+                # El widget confirma cuándo la sugerencia ya es visible: marca t_visible (latencia)
+                try:
+                    import json as _json
+                    message = _json.loads(raw)
+                except ValueError:
+                    continue
+                if isinstance(message, dict) and message.get("event") == "sugerencia_visible":
+                    try:
+                        suggestion_id = int(message.get("id") or 0)
+                    except (TypeError, ValueError):
+                        suggestion_id = 0
+                    if suggestion_id > 0:
+                        await app.state.trigger_service.mark_visible(suggestion_id)
         except WebSocketDisconnect:
             await ws_manager.disconnect_widget(websocket)
         except Exception as exc:
@@ -274,7 +316,14 @@ def create_app() -> FastAPI:
                 "is_mic_active": state.is_mic_active
             },
             "websockets": ws_manager.get_connection_counts(),
-            "ia": request.app.state.llm_service.summary()
+            "ia": request.app.state.llm_service.summary(),
+            "transcripcion": {
+                "modelo": request.app.state.whisper_service.model_label,
+                "pipeline_activo": request.app.state.speech_pipeline.is_running,
+                "segmentos": request.app.state.speech_pipeline.segments_transcribed,
+                "ultimo_ms": request.app.state.speech_pipeline.last_transcription_ms,
+                "error_carga": request.app.state.whisper_service.load_error or None,
+            }
         }
 
     # Errores de validación (422) sin eco de lo recibido. El manejador predeterminado de FastAPI

@@ -1,5 +1,6 @@
 """Async CRUD operations for Realtime Streamer Helper SQLite database."""
 
+import time
 from typing import Optional, List, Dict, Any
 from app.db.database import get_db_connection
 from app.core.llm_catalog import PROVIDERS, validate_full_order
@@ -21,41 +22,47 @@ async def get_user_config(db_path: str | None = None) -> UserConfigModel:
     """Obtiene la configuración activa del usuario (primer registro)."""
     async with get_db_connection(db_path) as db:
         async with db.execute(
-            """
-            SELECT id, api_key, tiempo_inactividad_chat, tiempo_inactividad_voz,
-                   modelo_llm, modo_audio, audio_device_id, umbral_ruido,
-                   cooldown_segundos, idioma, auto_finalizar_stream,
-                   sonido_notificacion, categoria_stream, updated_at
-            FROM Configuracion_Usuario
-            ORDER BY id ASC
-            LIMIT 1;
-            """
+            "SELECT * FROM Configuracion_Usuario ORDER BY id ASC LIMIT 1;"
         ) as cursor:
             row = await cursor.fetchone()
-            if not row:
-                # Si por alguna anomalía no existe, retornar valores por defecto
-                return UserConfigModel()
+    if not row:
+        # Si por alguna anomalía no existe, retornar valores por defecto
+        return UserConfigModel()
 
-            categoria = "gaming_general"
-            if "categoria_stream" in row.keys() and row["categoria_stream"]:
-                categoria = row["categoria_stream"]
+    keys = set(row.keys())
 
-            return UserConfigModel(
-                id=row["id"],
-                api_key=row["api_key"] or "",
-                tiempo_inactividad_chat=row["tiempo_inactividad_chat"],
-                tiempo_inactividad_voz=row["tiempo_inactividad_voz"],
-                modelo_llm=row["modelo_llm"] or "gemini-2.5-flash",
-                modo_audio=row["modo_audio"] or "performance",
-                audio_device_id=row["audio_device_id"] or "",
-                umbral_ruido=row["umbral_ruido"],
-                cooldown_segundos=row["cooldown_segundos"],
-                idioma=row["idioma"] or "es",
-                auto_finalizar_stream=bool(row["auto_finalizar_stream"]),
-                sonido_notificacion=bool(row["sonido_notificacion"]),
-                categoria_stream=categoria,
-                updated_at=row["updated_at"]
-            )
+    def col(name: str, default: Any) -> Any:
+        if name not in keys or row[name] is None or row[name] == "":
+            return default
+        return row[name]
+
+    defaults = UserConfigModel()
+    return UserConfigModel(
+        id=row["id"],
+        api_key=row["api_key"] or "",
+        tiempo_inactividad_chat=row["tiempo_inactividad_chat"],
+        tiempo_inactividad_voz=row["tiempo_inactividad_voz"],
+        modelo_llm=row["modelo_llm"] or "gemini-2.5-flash",
+        modo_audio=row["modo_audio"] or "performance",
+        audio_device_id=row["audio_device_id"] or "",
+        umbral_ruido=row["umbral_ruido"],
+        cooldown_segundos=row["cooldown_segundos"],
+        idioma=row["idioma"] or "es",
+        auto_finalizar_stream=bool(row["auto_finalizar_stream"]),
+        sonido_notificacion=bool(row["sonido_notificacion"]),
+        categoria_stream=col("categoria_stream", "gaming_general"),
+        titulo_stream=col("titulo_stream", ""),
+        detector_voz=col("detector_voz", defaults.detector_voz),
+        vad_respaldo_rms=bool(col("vad_respaldo_rms", 1)),
+        whisper_modelo=col("whisper_modelo", defaults.whisper_modelo),
+        buffer_transcripcion_segundos=int(col("buffer_transcripcion_segundos", defaults.buffer_transcripcion_segundos)),
+        chat_contexto_n=int(col("chat_contexto_n", defaults.chat_contexto_n)),
+        llm_temperatura=float(col("llm_temperatura", defaults.llm_temperatura)),
+        llm_max_tokens=int(col("llm_max_tokens", defaults.llm_max_tokens)),
+        llm_un_solo_proveedor=bool(col("llm_un_solo_proveedor", 1)),
+        sal_seudonimo=col("sal_seudonimo", ""),
+        updated_at=row["updated_at"]
+    )
 
 
 async def update_user_config(
@@ -67,7 +74,9 @@ async def update_user_config(
         "api_key", "tiempo_inactividad_chat", "tiempo_inactividad_voz",
         "modelo_llm", "modo_audio", "audio_device_id", "umbral_ruido",
         "cooldown_segundos", "idioma", "auto_finalizar_stream", "sonido_notificacion",
-        "categoria_stream"
+        "categoria_stream", "titulo_stream", "detector_voz", "vad_respaldo_rms", "whisper_modelo",
+        "buffer_transcripcion_segundos", "chat_contexto_n", "llm_temperatura", "llm_max_tokens",
+        "llm_un_solo_proveedor",
     }
     filtered_updates = {k: v for k, v in updates.items() if k in allowed_fields}
 
@@ -77,8 +86,9 @@ async def update_user_config(
     # Conversión de booleanos a enteros para SQLite
     if "auto_finalizar_stream" in filtered_updates:
         filtered_updates["auto_finalizar_stream"] = 1 if filtered_updates["auto_finalizar_stream"] else 0
-    if "sonido_notificacion" in filtered_updates:
-        filtered_updates["sonido_notificacion"] = 1 if filtered_updates["sonido_notificacion"] else 0
+    for bool_field in ("sonido_notificacion", "vad_respaldo_rms", "llm_un_solo_proveedor"):
+        if bool_field in filtered_updates:
+            filtered_updates[bool_field] = 1 if filtered_updates[bool_field] else 0
 
     set_clauses = [f"{field} = ?" for field in filtered_updates.keys()]
     set_clauses.append("updated_at = CURRENT_TIMESTAMP")
@@ -164,32 +174,69 @@ async def get_chat_message_count(
 # Operaciones para Registro_Sugerencias_LLM
 # ==============================================================================
 
+STUDY_FIELDS = (
+    "condicion", "t_inicio_silencio", "t_gatillo", "t_solicitud_llm", "t_respuesta_llm",
+    "t_emitida", "t_visible", "umbral_silencio_s", "cooldown_s", "palabras_transcripcion",
+    "mensajes_chat_contexto", "error_llm",
+)
+
+
 async def save_suggestion(
     sesion_id: str,
     texto_sugerencia: str,
     espectadores: int = 0,
     tokens_usados: int = 0,
-    tipo_sugerencia: str = "ancla_narrativa",
+    tipo_sugerencia: str = "continuar_hablando",
     db_path: str | None = None,
     fuente: str = "",
     proveedor: str = "",
-    modelo: str = ""
+    modelo: str = "",
+    **study: Any,
 ) -> int:
-    """Registra una sugerencia emitida hacia OBS junto con su origen (IA, caché o semilla)."""
-    sql = """
-    INSERT INTO Registro_Sugerencias_LLM (
-        sesion_id, espectadores, texto_sugerencia, tokens_usados, tipo_sugerencia,
-        fuente, proveedor, modelo
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?);
+    """Registra una sugerencia con su origen (llm, cache, semilla) y los datos del estudio.
+
+    `study` acepta las columnas de STUDY_FIELDS (marcas de tiempo, umbrales y tamaño del contexto).
     """
+    extra = {k: v for k, v in study.items() if k in STUDY_FIELDS}
+    columns = ["sesion_id", "espectadores", "texto_sugerencia", "tokens_usados", "tipo_sugerencia",
+               "fuente", "proveedor", "modelo", *extra.keys()]
+    values = [sesion_id, espectadores, texto_sugerencia, tokens_usados, tipo_sugerencia,
+              fuente or "", proveedor or "", modelo or "", *extra.values()]
+    sql = (
+        f"INSERT INTO Registro_Sugerencias_LLM ({', '.join(columns)}) "
+        f"VALUES ({', '.join('?' for _ in columns)});"
+    )
     async with get_db_connection(db_path) as db:
-        cursor = await db.execute(
-            sql,
-            (sesion_id, espectadores, texto_sugerencia, tokens_usados, tipo_sugerencia,
-             fuente or "", proveedor or "", modelo or "")
-        )
+        cursor = await db.execute(sql, values)
         await db.commit()
         return cursor.lastrowid or 0
+
+
+async def update_suggestion_times(
+    suggestion_id: int,
+    db_path: str | None = None,
+    only_if_empty: bool = True,
+    **times: Optional[float],
+) -> bool:
+    """Completa marcas de tiempo de una sugerencia ya guardada (p. ej. `t_visible` al confirmar OBS).
+
+    Con `only_if_empty` no se sobrescribe una marca ya registrada (la primera confirmación manda).
+    """
+    allowed = {"t_emitida", "t_visible"}
+    fields = {k: v for k, v in times.items() if k in allowed and v is not None}
+    if not suggestion_id or not fields:
+        return False
+    async with get_db_connection(db_path) as db:
+        changed = 0
+        for name, value in fields.items():
+            guard = f" AND {name} IS NULL" if only_if_empty else ""
+            cursor = await db.execute(
+                f"UPDATE Registro_Sugerencias_LLM SET {name} = ? WHERE id = ?{guard};",
+                (float(value), suggestion_id),
+            )
+            changed += cursor.rowcount or 0
+        await db.commit()
+    return changed > 0
 
 
 async def delete_suggestion(suggestion_id: int, db_path: str | None = None) -> None:
@@ -205,32 +252,26 @@ async def get_session_suggestions(
     sesion_id: str,
     db_path: str | None = None
 ) -> List[SuggestionModel]:
-    """Obtiene todas las sugerencias generadas en una sesión."""
+    """Obtiene todas las sugerencias de una sesión (con los datos del estudio)."""
     sql = """
-    SELECT id, sesion_id, timestamp, espectadores, texto_sugerencia, tokens_usados, tipo_sugerencia,
-           fuente, proveedor, modelo
-    FROM Registro_Sugerencias_LLM
+    SELECT * FROM Registro_Sugerencias_LLM
     WHERE sesion_id = ?
-    ORDER BY timestamp ASC;
+    ORDER BY id ASC;
     """
     async with get_db_connection(db_path) as db:
         async with db.execute(sql, (sesion_id,)) as cursor:
             rows = await cursor.fetchall()
-            return [
-                SuggestionModel(
-                    id=row["id"],
-                    sesion_id=row["sesion_id"],
-                    timestamp=row["timestamp"],
-                    espectadores=row["espectadores"],
-                    texto_sugerencia=row["texto_sugerencia"],
-                    tokens_usados=row["tokens_usados"],
-                    tipo_sugerencia=row["tipo_sugerencia"],
-                    fuente=row["fuente"] or "",
-                    proveedor=row["proveedor"] or "",
-                    modelo=row["modelo"] or ""
-                )
-                for row in rows
-            ]
+    result = []
+    for row in rows:
+        data = dict(row)
+        model_fields = set(SuggestionModel.model_fields)
+        clean = {k: v for k, v in data.items() if k in model_fields}
+        for text_field in ("fuente", "proveedor", "modelo", "condicion", "error_llm"):
+            clean[text_field] = clean.get(text_field) or ""
+        for int_field in ("palabras_transcripcion", "mensajes_chat_contexto"):
+            clean[int_field] = int(clean.get(int_field) or 0)
+        result.append(SuggestionModel(**clean))
+    return result
 
 
 # ==============================================================================
@@ -295,8 +336,8 @@ async def get_session_metrics(
     SELECT 
         COUNT(s.id) AS total_sugerencias,
         COALESCE(SUM(s.tokens_usados), 0) AS total_tokens,
-        COUNT(CASE WHEN v.estado = 'Aceptada' THEN 1 END) AS total_aceptadas,
-        COUNT(CASE WHEN v.estado = 'Ignorada' THEN 1 END) AS total_ignoradas,
+        COUNT(CASE WHEN v.estado = 'Correspondencia alta' THEN 1 END) AS total_corr_alta,
+        COUNT(CASE WHEN v.estado = 'Correspondencia baja' THEN 1 END) AS total_corr_baja,
         COUNT(CASE WHEN v.estado = 'Pendiente' THEN 1 END) AS total_pendientes,
         COALESCE(AVG(v.score_similitud), 0.0) AS promedio_similitud
     FROM Registro_Sugerencias_LLM s
@@ -310,25 +351,27 @@ async def get_session_metrics(
                 return {
                     "total_sugerencias": 0,
                     "total_tokens": 0,
-                    "total_aceptadas": 0,
-                    "total_ignoradas": 0,
+                    "total_correspondencia_alta": 0,
+                    "total_correspondencia_baja": 0,
                     "total_pendientes": 0,
-                    "tasa_aceptacion_pct": 0.0,
-                    "promedio_similitud": 0.0
+                    "correspondencia_estimada_alta_pct": 0.0,
+                    "promedio_correspondencia_estimada": 0.0
                 }
 
             total_sug = row["total_sugerencias"]
-            aceptadas = row["total_aceptadas"]
-            tasa = round((aceptadas / total_sug) * 100, 2) if total_sug > 0 else 0.0
+            altas = row["total_corr_alta"]
+            tasa = round((altas / total_sug) * 100, 2) if total_sug > 0 else 0.0
 
+            # «Correspondencia estimada» es léxica (no semántica) y NO mide si la sugerencia se usó:
+            # el uso real sale de la revisión del creador (CSV de revisión).
             return {
                 "total_sugerencias": total_sug,
                 "total_tokens": row["total_tokens"],
-                "total_aceptadas": aceptadas,
-                "total_ignoradas": row["total_ignoradas"],
+                "total_correspondencia_alta": altas,
+                "total_correspondencia_baja": row["total_corr_baja"],
                 "total_pendientes": row["total_pendientes"],
-                "tasa_aceptacion_pct": tasa,
-                "promedio_similitud": round(float(row["promedio_similitud"]), 3)
+                "correspondencia_estimada_alta_pct": tasa,
+                "promedio_correspondencia_estimada": round(float(row["promedio_similitud"]), 3)
             }
 
 
@@ -577,3 +620,210 @@ async def save_provider_pause(
     async with get_db_connection(db_path) as db:
         await db.execute(sql + ";", params)
         await db.commit()
+
+
+# ==============================================================================
+# Registro del estudio: sesiones (condición A/B), transcripción, silencios y recursos
+# ==============================================================================
+
+SESSION_SNAPSHOT_FIELDS = (
+    "umbral_silencio_s", "cooldown_s", "detector_voz", "whisper_modelo", "buffer_transcripcion_s",
+    "chat_contexto_n", "proveedor", "modelo", "llm_temperatura", "llm_max_tokens", "categoria", "titulo",
+)
+
+
+async def create_session(
+    sesion_id: str,
+    condicion: str,
+    inicio: Optional[float] = None,
+    db_path: str | None = None,
+    **snapshot: Any,
+) -> None:
+    """Crea la fila de la sesión con su condición (A o B) y los parámetros vigentes."""
+    if condicion not in ("A", "B"):
+        raise ValueError("La condición de la sesión debe ser 'A' o 'B'.")
+    extra = {k: v for k, v in snapshot.items() if k in SESSION_SNAPSHOT_FIELDS}
+    columns = ["sesion_id", "condicion", "inicio", *extra.keys()]
+    values = [sesion_id, condicion, float(inicio if inicio is not None else time.time()), *extra.values()]
+    placeholders = ", ".join("?" for _ in columns)
+    async with get_db_connection(db_path) as db:
+        await db.execute(
+            f"INSERT OR REPLACE INTO Sesiones ({', '.join(columns)}) VALUES ({placeholders});",
+            values,
+        )
+        await db.commit()
+
+
+async def update_session(sesion_id: str, db_path: str | None = None, **fields: Any) -> None:
+    """Actualiza campos de la sesión (detector efectivo, estado del chat, fin...)."""
+    allowed = set(SESSION_SNAPSHOT_FIELDS) | {"fin", "duracion_s", "chat_estado", "chat_caidas"}
+    clean = {k: v for k, v in fields.items() if k in allowed}
+    if not clean:
+        return
+    assignments = ", ".join(f"{k} = ?" for k in clean)
+    async with get_db_connection(db_path) as db:
+        await db.execute(
+            f"UPDATE Sesiones SET {assignments} WHERE sesion_id = ?;",
+            (*clean.values(), sesion_id),
+        )
+        await db.commit()
+
+
+async def finish_session(sesion_id: str, fin: Optional[float] = None, db_path: str | None = None) -> None:
+    """Cierra la sesión y guarda su duración."""
+    end = float(fin if fin is not None else time.time())
+    async with get_db_connection(db_path) as db:
+        await db.execute(
+            "UPDATE Sesiones SET fin = ?, duracion_s = ROUND(? - inicio, 3) WHERE sesion_id = ?;",
+            (end, end, sesion_id),
+        )
+        await db.commit()
+
+
+async def get_session(sesion_id: str, db_path: str | None = None) -> Optional[Dict[str, Any]]:
+    async with get_db_connection(db_path) as db:
+        async with db.execute("SELECT * FROM Sesiones WHERE sesion_id = ?;", (sesion_id,)) as cursor:
+            row = await cursor.fetchone()
+    return dict(row) if row else None
+
+
+async def list_sessions(db_path: str | None = None, limit: int = 100) -> List[Dict[str, Any]]:
+    async with get_db_connection(db_path) as db:
+        async with db.execute("SELECT * FROM Sesiones ORDER BY inicio DESC LIMIT ?;", (limit,)) as cursor:
+            rows = await cursor.fetchall()
+    return [dict(row) for row in rows]
+
+
+async def save_transcript_segment(
+    sesion_id: str,
+    t_inicio: float,
+    t_fin: float,
+    texto: str,
+    duracion_audio_s: float = 0.0,
+    tiempo_transcripcion_ms: float = 0.0,
+    modelo: str = "",
+    db_path: str | None = None,
+) -> int:
+    """Guarda un segmento de TEXTO transcrito con marca de tiempo (nunca audio)."""
+    async with get_db_connection(db_path) as db:
+        cursor = await db.execute(
+            "INSERT INTO Transcripcion_Segmentos "
+            "(sesion_id, t_inicio, t_fin, texto, duracion_audio_s, tiempo_transcripcion_ms, modelo) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?);",
+            (sesion_id, float(t_inicio), float(t_fin), texto, float(duracion_audio_s),
+             float(tiempo_transcripcion_ms), modelo),
+        )
+        await db.commit()
+        return cursor.lastrowid or 0
+
+
+async def get_transcript_segments(sesion_id: str, db_path: str | None = None) -> List[Dict[str, Any]]:
+    async with get_db_connection(db_path) as db:
+        async with db.execute(
+            "SELECT * FROM Transcripcion_Segmentos WHERE sesion_id = ? ORDER BY t_inicio ASC, id ASC;",
+            (sesion_id,),
+        ) as cursor:
+            rows = await cursor.fetchall()
+    return [dict(row) for row in rows]
+
+
+async def save_silence_periods(
+    sesion_id: str, periods: List[Dict[str, Any]], db_path: str | None = None
+) -> int:
+    """Guarda periodos de silencio de voz: dicts con t_inicio, t_fin, detector y umbral_s."""
+    rows = [
+        (sesion_id, float(p["t_inicio"]), float(p["t_fin"]),
+         round(float(p["t_fin"]) - float(p["t_inicio"]), 3), p.get("detector", ""), p.get("umbral_s"))
+        for p in periods if float(p["t_fin"]) >= float(p["t_inicio"])
+    ]
+    if not rows:
+        return 0
+    async with get_db_connection(db_path) as db:
+        await db.executemany(
+            "INSERT INTO Periodos_Silencio (sesion_id, t_inicio, t_fin, duracion_s, detector, umbral_s) "
+            "VALUES (?, ?, ?, ?, ?, ?);",
+            rows,
+        )
+        await db.commit()
+    return len(rows)
+
+
+async def get_silence_periods(sesion_id: str, db_path: str | None = None) -> List[Dict[str, Any]]:
+    async with get_db_connection(db_path) as db:
+        async with db.execute(
+            "SELECT * FROM Periodos_Silencio WHERE sesion_id = ? ORDER BY t_inicio ASC;", (sesion_id,)
+        ) as cursor:
+            rows = await cursor.fetchall()
+    return [dict(row) for row in rows]
+
+
+async def save_resource_sample(
+    sesion_id: str, timestamp: float, cpu_pct: float, ram_mb: float, db_path: str | None = None
+) -> None:
+    async with get_db_connection(db_path) as db:
+        await db.execute(
+            "INSERT INTO Metricas_Recursos (sesion_id, timestamp, cpu_pct, ram_mb) VALUES (?, ?, ?, ?);",
+            (sesion_id, float(timestamp), float(cpu_pct), float(ram_mb)),
+        )
+        await db.commit()
+
+
+async def get_resource_samples(sesion_id: str, db_path: str | None = None) -> List[Dict[str, Any]]:
+    async with get_db_connection(db_path) as db:
+        async with db.execute(
+            "SELECT * FROM Metricas_Recursos WHERE sesion_id = ? ORDER BY timestamp ASC;", (sesion_id,)
+        ) as cursor:
+            rows = await cursor.fetchall()
+    return [dict(row) for row in rows]
+
+
+async def get_chat_stats(sesion_id: str, db_path: str | None = None) -> Dict[str, int]:
+    """Mensajes del chat y autores únicos (seudónimos) de una sesión."""
+    async with get_db_connection(db_path) as db:
+        async with db.execute(
+            "SELECT COUNT(*) AS total, COUNT(DISTINCT autor) AS autores FROM Log_Chat WHERE sesion_id = ?;",
+            (sesion_id,),
+        ) as cursor:
+            row = await cursor.fetchone()
+    return {"mensajes_chat": int(row["total"] or 0), "autores_unicos": int(row["autores"] or 0)}
+
+
+async def delete_session_data(sesion_id: str, db_path: str | None = None) -> Dict[str, int]:
+    """Borra todos los datos de una sesión (chat, transcripción, silencios, sugerencias, recursos)."""
+    deleted: Dict[str, int] = {}
+    async with get_db_connection(db_path) as db:
+        await db.execute("BEGIN IMMEDIATE;")
+        try:
+            cursor = await db.execute(
+                "DELETE FROM Validacion_Desempeno_IA WHERE sugerencia_id IN "
+                "(SELECT id FROM Registro_Sugerencias_LLM WHERE sesion_id = ?);",
+                (sesion_id,),
+            )
+            deleted["Validacion_Desempeno_IA"] = cursor.rowcount or 0
+            for table in ("Registro_Sugerencias_LLM", "Log_Chat", "Transcripcion_Segmentos",
+                          "Periodos_Silencio", "Metricas_Recursos", "Sesiones"):
+                cursor = await db.execute(f"DELETE FROM {table} WHERE sesion_id = ?;", (sesion_id,))
+                deleted[table] = cursor.rowcount or 0
+            await db.commit()
+        except Exception:
+            await db.rollback()
+            raise
+    return deleted
+
+
+async def get_cached_llm_suggestion(
+    categoria: str, exclude_texts: Optional[List[str]] = None, db_path: str | None = None
+) -> Optional[str]:
+    """Respaldo «cache»: una sugerencia generada antes por el LLM (no del banco semilla)."""
+    excludes = [t for t in (exclude_texts or []) if t]
+    not_in = f"AND texto NOT IN ({', '.join('?' for _ in excludes)})" if excludes else ""
+    sql = (
+        "SELECT texto FROM Sugerencias_Cache_Local "
+        "WHERE fuente <> 'semilla' AND tipo_sugerencia = 'continuar_hablando' "
+        f"AND (categoria = ? OR categoria = 'gaming_general') {not_in} "
+        "ORDER BY veces_usada ASC, RANDOM() LIMIT 1;"
+    )
+    async with get_db_connection(db_path) as db:
+        async with db.execute(sql, (categoria, *excludes)) as cursor:
+            row = await cursor.fetchone()
+    return row["texto"] if row else None

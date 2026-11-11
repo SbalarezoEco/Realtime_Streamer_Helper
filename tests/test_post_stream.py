@@ -64,7 +64,7 @@ async def test_post_stream_populated_session():
         sugerencia_id=sug_id,
         texto_transcrito="Oigan, ¿qué juego quieren que juguemos en el siguiente directo?",
         score_similitud=0.85,
-        estado="Aceptada",
+        estado="Correspondencia alta",
         db_path=TEST_POST_DB
     )
 
@@ -75,8 +75,8 @@ async def test_post_stream_populated_session():
     assert report["session_id"] == session_id
     assert report["metricas_clave"]["total_chat_mensajes"] == 2
     assert report["metricas_clave"]["total_sugerencias"] == 1
-    assert report["metricas_clave"]["total_aceptadas"] == 1
-    assert report["metricas_clave"]["tasa_aceptacion_pct"] == 100.0
+    assert report["metricas_clave"]["total_correspondencia_alta"] == 1
+    assert report["metricas_clave"]["correspondencia_estimada_alta_pct"] == 100.0
     assert len(report["consejos_retencion"]) >= 2
     assert len(report["areas_mejora"]) >= 2
     assert "# 📊 Reporte Post-Stream" in report["markdown_completo"]

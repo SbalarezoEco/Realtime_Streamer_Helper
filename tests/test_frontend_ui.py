@@ -19,7 +19,8 @@ async def test_frontend_dashboard_endpoint():
         assert "Realtime Streamer Helper" in html
         assert "Medidor de Combustible" in html
         assert "VU-Meter" in html
-        assert "Gatillo de Inactividad Dual" in html
+        assert "Gatillo por silencio de voz" in html
+        assert "session-condition-select" in html
         assert "btn-manual-trigger" in html
         assert "report-modal" in html
 

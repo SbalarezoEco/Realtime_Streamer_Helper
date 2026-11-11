@@ -72,7 +72,8 @@ async def test_full_streamer_workflow_journey():
         res_fuel = await client.get("/api/config/fuel-meter")
         assert res_fuel.status_code == 200
         fuel_data = res_fuel.json()
-        assert fuel_data["intervalo_minimo_entre_sugerencias_segundos"] == 75
+        # Solo cuenta el silencio de voz (10 s) y el cooldown (45 s): el chat ya no es condición
+        assert fuel_data["intervalo_minimo_entre_sugerencias_segundos"] == 45
         assert fuel_data["llamadas_ia_por_hora_estimadas"] > 0
 
         # PASO 4: Streamer calibra OBS Studio con una sugerencia de prueba

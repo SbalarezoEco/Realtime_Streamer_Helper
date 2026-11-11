@@ -64,18 +64,18 @@ async def test_semantic_similarity_calculation():
 
     # 1. Textos idénticos deben tener similitud 1.0
     s1 = "Comenta cuál es tu arma favorita en el juego"
-    score_identical = await service.compute_similarity(s1, s1)
+    score_identical = await service.compute_estimated_correspondence(s1, s1)
     assert score_identical >= 0.99
 
     # 2. Textos similares semánticamente
     s2 = "Oigan chicos, ¿cuál es su arma preferida en este juego?"
-    score_similar = await service.compute_similarity(s1, s2)
+    score_similar = await service.compute_estimated_correspondence(s1, s2)
     assert score_similar > 0.50
 
     # 3. Textos completamente ajenos
     s3 = "La receta del pastel de manzana requiere harina y azúcar"
-    score_diff = await service.compute_similarity(s1, s3)
+    score_diff = await service.compute_estimated_correspondence(s1, s3)
     assert score_diff < 0.30
 
     # 4. Texto vacío
-    assert await service.compute_similarity("", s1) == 0.0
+    assert await service.compute_estimated_correspondence("", s1) == 0.0

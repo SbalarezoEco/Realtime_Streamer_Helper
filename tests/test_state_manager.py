@@ -39,67 +39,44 @@ async def test_sliding_window_bound():
 
 
 @pytest.mark.asyncio
-async def test_dual_trigger_logic():
-    """Valida minuciosamente las condiciones del Gatillo Dual."""
+async def test_voice_silence_trigger_logic():
+    """El gatillo depende solo del silencio de VOZ y del cooldown; el chat es solo contexto."""
     manager = AppStateManager()
-    await manager.start_session()
-
-    # Condiciones: 10s inactividad chat, 5s silencio voz, 15s cooldown
-    chat_timeout = 10
-    voice_timeout = 5
-    cooldown = 15
-
-    # 1. Ambos activos recientemente -> NO disparar
+    await manager.start_session(condition="B")
+    voice_timeout, cooldown = 5, 15
     now = time.monotonic()
-    manager.last_chat_timestamp = now
+
+    # 1. El creador habla ahora -> NO disparar (aunque el chat esté vacío desde hace mucho)
+    manager.last_chat_timestamp = now - 600
     manager.last_voice_timestamp = now
-    assert await manager.can_fire_trigger(chat_timeout, voice_timeout, cooldown) is False
+    assert await manager.can_fire_trigger(voice_timeout, cooldown) is False
 
-    # 2. Solo chat en silencio, pero streamer hablando -> NO disparar
-    manager.last_chat_timestamp = now - 20  # Chat inactivo hace 20s
-    manager.last_voice_timestamp = now      # Voz activa ahora
-    assert await manager.can_fire_trigger(chat_timeout, voice_timeout, cooldown) is False
-
-    # 3. Solo streamer en silencio, pero chat activo -> NO disparar
-    manager.last_chat_timestamp = now       # Chat activo ahora
-    manager.last_voice_timestamp = now - 10 # Voz inactiva hace 10s
-    assert await manager.can_fire_trigger(chat_timeout, voice_timeout, cooldown) is False
-
-    # 4. Ambos en silencio y cooldown cumplido -> SÍ disparar
-    manager.last_chat_timestamp = now - 20
+    # 2. Silencio de voz suficiente y chat MUY activo -> SÍ disparar (el chat ya no bloquea)
+    manager.last_chat_timestamp = now
     manager.last_voice_timestamp = now - 10
-    manager.last_suggestion_timestamp = 0.0
-    assert await manager.can_fire_trigger(chat_timeout, voice_timeout, cooldown) is True
+    assert await manager.can_fire_trigger(voice_timeout, cooldown) is True
 
-    # 5. Cooldown aún activo tras sugerencia -> NO disparar
-    manager.last_suggestion_timestamp = now - 5  # Emitida hace 5s (menor que cooldown de 15s)
-    assert await manager.can_fire_trigger(chat_timeout, voice_timeout, cooldown) is False
+    # 3. Cooldown aún activo tras una sugerencia -> NO disparar
+    manager.last_suggestion_timestamp = now - 5
+    assert await manager.can_fire_trigger(voice_timeout, cooldown) is False
+    manager.last_suggestion_timestamp = now - 20
+    assert await manager.can_fire_trigger(voice_timeout, cooldown) is True
 
 
 @pytest.mark.asyncio
-async def test_smart_backoff_on_ignored_suggestions():
-    """Comprueba que ignorar 3 sugerencias duplique el tiempo de enfriamiento."""
+async def test_condition_a_never_fires_and_no_backoff():
+    """En condición A no se dispara nunca; en B el cooldown aplicado es siempre el configurado."""
     manager = AppStateManager()
-    await manager.start_session()
+    await manager.start_session(condition="A")
+    manager.last_voice_timestamp = time.monotonic() - 600
+    assert await manager.can_fire_trigger(5, 15) is False
+    await manager.stop_session()
 
+    await manager.start_session(condition="B")
     now = time.monotonic()
-    manager.last_chat_timestamp = now - 60
     manager.last_voice_timestamp = now - 60
-
-    # Simular 3 sugerencias ignoradas
     for _ in range(3):
-        await manager.record_suggestion_emitted(1, "Sugerencia", "rompehielos", 0)
+        await manager.record_suggestion_emitted(1, "Sugerencia", "continuar_hablando", 0)
         await manager.record_validation_completed(is_accepted=False)
-
-    assert manager.consecutive_ignored_suggestions == 3
-
-    # Con cooldown base de 20s, ahora el cooldown efectivo debe ser 40s
-    manager.last_suggestion_timestamp = now - 25  # Pasaron 25s (> 20s base pero < 40s duplicado)
-    assert await manager.can_fire_trigger(10, 5, 20) is False
-
-    manager.last_suggestion_timestamp = now - 45  # Pasaron 45s (> 40s duplicado)
-    assert await manager.can_fire_trigger(10, 5, 20) is True
-
-    # Si el streamer habla, el contador decrece
-    await manager.update_audio_level(rms=0.08, is_speech=True)
-    assert manager.consecutive_ignored_suggestions < 3
+    manager.last_suggestion_timestamp = now - 25   # > 20 s configurados: sin duplicar el cooldown
+    assert await manager.can_fire_trigger(5, 20) is True

@@ -73,7 +73,10 @@
         const tipo = (data.tipo || 'rompehielos').toLowerCase();
         badge.className = 'badge';
 
-        if (tipo.includes('ancla')) {
+        if (tipo.includes('continuar')) {
+            badge.classList.add('badge-ancla');
+            badge.innerHTML = '<span>💡</span> Para seguir hablando';
+        } else if (tipo.includes('ancla')) {
             badge.classList.add('badge-ancla');
             badge.innerHTML = '<span>💡</span> Ancla Narrativa';
         } else if (tipo.includes('trivia')) {
@@ -104,6 +107,16 @@
         // Mostrar elemento con transición CSS
         card.classList.remove('hiding');
         card.classList.add('visible');
+
+        // Confirmar al servidor cuándo la sugerencia ya está en pantalla (mide la latencia real).
+        // Se espera al siguiente cuadro pintado para no adelantar la marca.
+        if (data.id && Number(data.id) > 0 && Number(data.id) !== 999999) {
+            requestAnimationFrame(() => requestAnimationFrame(() => {
+                if (ws && ws.readyState === WebSocket.OPEN) {
+                    ws.send(JSON.stringify({ event: 'sugerencia_visible', id: Number(data.id) }));
+                }
+            }));
+        }
 
         // Programar ocultamiento automático
         hideTimeout = setTimeout(() => {

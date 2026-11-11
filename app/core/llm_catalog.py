@@ -35,8 +35,9 @@ PROVIDERS: Dict[str, ProviderSpec] = {
         id="groq",
         nombre="Groq",
         empresa="Groq",
-        modelos=("openai/gpt-oss-120b", "openai/gpt-oss-20b", "llama-3.3-70b-versatile"),
-        modelo_por_defecto="openai/gpt-oss-120b",
+        modelos=("llama-3.3-70b-versatile", "openai/gpt-oss-120b", "openai/gpt-oss-20b"),
+        # Modelo del piloto: sin tokens de razonamiento, latencia baja y buen español
+        modelo_por_defecto="llama-3.3-70b-versatile",
         url_clave="https://console.groq.com/keys",
         variable_entorno="GROQ_API_KEY",
         prefijo_clave="gsk_",
@@ -63,8 +64,8 @@ PROVIDERS: Dict[str, ProviderSpec] = {
     ),
 }
 
-# Orden inicial: primero los que tienen capa gratuita.
-DEFAULT_ORDER: List[str] = ["gemini", "groq", "claude", "openai"]
+# Orden inicial: Groq es el proveedor por defecto y el del piloto; los demás son opcionales.
+DEFAULT_ORDER: List[str] = ["groq", "gemini", "claude", "openai"]
 
 
 def is_valid_provider(provider_id: str) -> bool:

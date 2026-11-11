@@ -17,9 +17,10 @@ httpx>=0.27.0
 sounddevice>=0.4.6
 numpy>=1.26.0
 
-# Transcripción de 30 s tras cada sugerencia (servicio web gratuito de Google Speech, sin clave).
-# En Windows y Linux x86_64 trae su propio FLAC; en Linux ARM: sudo apt install flac
-SpeechRecognition>=3.11.0
+# Transcripción LOCAL (el audio no sale del equipo) y VAD Silero incluido (onnxruntime)
+faster-whisper>=1.1.0
+# CPU y RAM del proceso para el registro del estudio
+psutil>=5.9
 
 # Pruebas
 pytest>=8.0.0

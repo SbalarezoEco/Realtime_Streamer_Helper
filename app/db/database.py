@@ -1,6 +1,7 @@
 """Async SQLite database engine and schema initializer using aiosqlite."""
 
 import os
+import secrets
 from contextlib import asynccontextmanager
 from typing import AsyncGenerator
 import aiosqlite
@@ -8,7 +9,7 @@ import aiosqlite
 from app.core.config import get_settings, resolve_project_path
 from app.core.llm_catalog import PROVIDERS, DEFAULT_ORDER
 from app.core.logging_config import logger
-from app.db.models import ALL_TABLE_STATEMENTS
+from app.db.models import ALL_TABLE_STATEMENTS, SUGERENCIAS_STUDY_COLUMNS
 
 
 def get_db_path() -> str:
@@ -55,6 +56,31 @@ async def init_db(db_path: str | None = None) -> None:
         await _add_column_if_missing(db, "Registro_Sugerencias_LLM", "proveedor", "TEXT DEFAULT ''")
         await _add_column_if_missing(db, "Registro_Sugerencias_LLM", "modelo", "TEXT DEFAULT ''")
         await _add_column_if_missing(db, "Proveedores_IA", "clave_borrada", "INTEGER DEFAULT 0")
+        settings = get_settings()
+        for column, definition in (
+            ("titulo_stream", "TEXT DEFAULT ''"),
+            ("detector_voz", f"TEXT DEFAULT '{settings.default_voice_detector}'"),
+            ("vad_respaldo_rms", f"INTEGER DEFAULT {1 if settings.default_vad_rms_fallback else 0}"),
+            ("whisper_modelo", f"TEXT DEFAULT '{settings.default_whisper_model}'"),
+            ("buffer_transcripcion_segundos", f"INTEGER DEFAULT {settings.default_transcript_buffer_seconds}"),
+            ("chat_contexto_n", f"INTEGER DEFAULT {settings.default_chat_context_messages}"),
+            ("llm_temperatura", f"REAL DEFAULT {settings.default_llm_temperature}"),
+            ("llm_max_tokens", f"INTEGER DEFAULT {settings.default_llm_max_tokens}"),
+            ("llm_un_solo_proveedor", f"INTEGER DEFAULT {1 if settings.default_llm_single_provider else 0}"),
+            ("sal_seudonimo", "TEXT DEFAULT ''"),
+        ):
+            await _add_column_if_missing(db, "Configuracion_Usuario", column, definition)
+        for column, definition in SUGERENCIAS_STUDY_COLUMNS:
+            await _add_column_if_missing(db, "Registro_Sugerencias_LLM", column, definition)
+
+        # La similitud léxica ya no se llama «aceptación»: se renombran los estados antiguos
+        await db.execute(
+            "UPDATE Validacion_Desempeno_IA SET estado = 'Correspondencia alta' WHERE estado = 'Aceptada';"
+        )
+        await db.execute(
+            "UPDATE Validacion_Desempeno_IA SET estado = 'Correspondencia baja' WHERE estado = 'Ignorada';"
+        )
+        await db.commit()
 
         # Comprobar si ya existe una configuración de usuario
         async with db.execute("SELECT COUNT(*) AS total FROM Configuracion_Usuario") as cursor:
@@ -63,7 +89,6 @@ async def init_db(db_path: str | None = None) -> None:
 
         # Crear configuración inicial por defecto si la tabla está vacía
         if count == 0:
-            settings = get_settings()
             insert_sql = """
             INSERT INTO Configuracion_Usuario (
                 api_key, tiempo_inactividad_chat, tiempo_inactividad_voz,
@@ -89,6 +114,14 @@ async def init_db(db_path: str | None = None) -> None:
             )
             await db.commit()
             logger.info("Registro de configuración inicial creado exitosamente.")
+
+        # Sal local para seudonimizar autores del chat (se crea una vez y nunca sale del equipo)
+        await db.execute(
+            "UPDATE Configuracion_Usuario SET sal_seudonimo = ? "
+            "WHERE COALESCE(sal_seudonimo, '') = '';",
+            (secrets.token_hex(16),),
+        )
+        await db.commit()
 
         # Proveedores de IA: crear los que falten y mover la clave antigua de Gemini a su fila
         await _seed_providers(db)

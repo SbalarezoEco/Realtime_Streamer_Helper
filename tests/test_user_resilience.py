@@ -51,8 +51,8 @@ async def test_session_metrics_with_zero_data():
     metrics = await get_session_metrics("sesion_inexistente", RESILIENCE_DB)
 
     assert metrics["total_sugerencias"] == 0
-    assert metrics["tasa_aceptacion_pct"] == 0.0
-    assert metrics["promedio_similitud"] == 0.0
+    assert metrics["correspondencia_estimada_alta_pct"] == 0.0
+    assert metrics["promedio_correspondencia_estimada"] == 0.0
 
 
 @pytest.mark.asyncio
