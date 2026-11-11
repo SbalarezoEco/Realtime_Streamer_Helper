@@ -133,7 +133,7 @@ Las claves también se pueden poner en un `.env` (ver `.env.example`).
 .venv/bin/pytest -q tests              # Linux
 ```
 
-164 pruebas (162 pasan y 2 se omiten si el entorno no tiene micrófono/PortAudio). Ninguna usa claves reales ni red: `tests/llm_fakes.py` simula los proveedores y el audio se simula con arreglos numpy. `tests/test_titulacion_redesign.py` cubre la transcripción local, Silero VAD, el gatillo por silencio de voz, la generación contextual, la capa de proveedores, el chat seudonimizado, el registro A/B, la correspondencia estimada y la privacidad.
+164 pruebas (162 pasan; 2 se omiten si Node.js no está instalado, porque prueban el JavaScript del panel). Ninguna usa claves reales ni red: `tests/llm_fakes.py` simula los proveedores y el audio se simula con arreglos numpy. `tests/test_titulacion_redesign.py` cubre la transcripción local, Silero VAD, el gatillo por silencio de voz, la generación contextual, la capa de proveedores, el chat seudonimizado, el registro A/B, la correspondencia estimada y la privacidad.
 
 ### Latencia de 20 disparos
 ```powershell
