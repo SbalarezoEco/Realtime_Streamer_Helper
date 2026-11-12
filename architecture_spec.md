@@ -68,7 +68,7 @@ ValidatorService (30 s después): correspondencia estimada (léxica) con lo que 
 ### 3.3 Proveedores de IA (2.5)
 - Capa con interfaz común `LLMProvider` (`generate`, `check`) en `app/services/llm_providers.py`:
   `OpenAICompatibleProvider` (Groq y OpenAI), `GeminiProvider`, `AnthropicProvider`.
-- **Groq** es el proveedor por defecto y el del piloto (`llama-3.3-70b-versatile`).
+- **Groq** es el proveedor por defecto y el del piloto (`openai/gpt-oss-120b`; `llama-3.3-70b-versatile` ya no está disponible en la cuenta de prueba en nov-2026).
 - Configurables: proveedor (orden de la lista), modelo, clave, temperatura y máximo de tokens.
 - **Modo piloto** (`llm_un_solo_proveedor`, activo por defecto): se usa solo el primer proveedor
   activo con clave; si falla o está en pausa no se salta a otro proveedor, se usa el respaldo local.

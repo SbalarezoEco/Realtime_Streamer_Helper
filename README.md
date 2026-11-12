@@ -59,7 +59,7 @@ La tarjeta **🧾 Sesiones del piloto** permite descargar estos archivos y **bor
 
 ## 🔑 Proveedores de IA
 
-En `/config`, sección **Proveedores de IA**: cada proveedor (Groq, Gemini, Claude, ChatGPT) tiene su clave (oculta), su modelo (lista cerrada) y un botón **Probar** que no gasta cuota. **Groq va primero por defecto** (modelo `llama-3.3-70b-versatile`).
+En `/config`, sección **Proveedores de IA**: cada proveedor (Groq, Gemini, Claude, ChatGPT) tiene su clave (oculta), su modelo (lista cerrada) y un botón **Probar** que no gasta cuota. **Groq va primero por defecto** (modelo `openai/gpt-oss-120b`).
 
 - **Modo piloto (un solo proveedor y modelo, activado por defecto):** se usa solo el primero de la lista que esté activo y tenga clave. Si falla o está en pausa, **no** se salta a otro proveedor: se usa el respaldo local. Así todas las sesiones del piloto usan el mismo proveedor y modelo.
 - **Temperatura** (0,7) y **máximo de tokens** (300) se configuran en el panel.

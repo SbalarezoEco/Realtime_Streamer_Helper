@@ -393,7 +393,9 @@ async def test_temperature_and_max_tokens_are_sent():
     llm.apply_generation_settings(temperature=0.3, max_tokens=150)
     await llm.generate_contextual_suggestion("hola", [], "cat", "tit", [])
     body = json.loads(fake.requests[0].content)
-    assert body["temperature"] == 0.3 and body["max_completion_tokens"] == 150
+    # Modelo por defecto openai/gpt-oss-*: el razonamiento cuenta aparte (+512 tokens)
+    extra = 512 if body["model"].startswith("openai/gpt-oss") else 0
+    assert body["temperature"] == 0.3 and body["max_completion_tokens"] == 150 + extra
 
 
 @pytest.mark.asyncio

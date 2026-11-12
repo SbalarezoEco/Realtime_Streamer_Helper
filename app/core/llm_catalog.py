@@ -35,9 +35,9 @@ PROVIDERS: Dict[str, ProviderSpec] = {
         id="groq",
         nombre="Groq",
         empresa="Groq",
-        modelos=("llama-3.3-70b-versatile", "openai/gpt-oss-120b", "openai/gpt-oss-20b"),
-        # Modelo del piloto: sin tokens de razonamiento, latencia baja y buen español
-        modelo_por_defecto="llama-3.3-70b-versatile",
+        modelos=("openai/gpt-oss-120b", "openai/gpt-oss-20b", "llama-3.3-70b-versatile"),
+        # Modelo del piloto: llama-3.3-70b-versatile ya no está en la cuenta (nov-2026); gpt-oss razona en «low»
+        modelo_por_defecto="openai/gpt-oss-120b",
         url_clave="https://console.groq.com/keys",
         variable_entorno="GROQ_API_KEY",
         prefijo_clave="gsk_",
