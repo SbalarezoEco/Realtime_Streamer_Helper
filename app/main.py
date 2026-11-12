@@ -214,6 +214,16 @@ def create_app() -> FastAPI:
         allow_headers=["*"],
     )
 
+    # El navegador (y la fuente de navegador de OBS) debe revalidar el panel, el widget y sus
+    # archivos estáticos: sin esto seguían mostrando versiones viejas tras actualizar el código.
+    @app.middleware("http")
+    async def no_stale_frontend(request, call_next):
+        response = await call_next(request)
+        path = request.url.path
+        if path.startswith("/static/") or path in ("/config", "/widget"):
+            response.headers["Cache-Control"] = "no-cache"
+        return response
+
     # Montar routers REST
     app.include_router(stream_router)
     app.include_router(config_router)

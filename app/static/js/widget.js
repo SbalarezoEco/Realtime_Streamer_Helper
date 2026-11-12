@@ -70,7 +70,9 @@
         }
 
         // La sugerencia que estaba en pantalla pasa al historial (no desaparece)
-        const previous = card.classList.contains('visible') ? textEl.textContent.trim() : '';
+        const previous = card.classList.contains('visible') && card.dataset.placeholder !== '1'
+            ? textEl.textContent.trim() : '';
+        delete card.dataset.placeholder;
         if (historyEl && previous) {
             const item = document.createElement('div');
             item.className = 'history-item';
@@ -182,8 +184,24 @@
         };
     }
 
+    // Fuera de OBS (pestaña normal del navegador) el fondo transparente se ve blanco y la
+    // tarjeta oculta parece un fallo: se muestra fondo oscuro y un aviso de espera.
+    function setupStandaloneView() {
+        if (window.obsstudio) return;  // en OBS se conserva la transparencia
+        document.documentElement.style.setProperty('background', '#0B1120', 'important');
+        document.body.style.setProperty('background', '#0B1120', 'important');
+        if (textEl && card && !card.classList.contains('visible')) {
+            textEl.textContent = 'Conectado. Esperando la próxima sugerencia…';
+            card.dataset.placeholder = '1';
+            card.classList.add('visible');
+        }
+    }
+
     // Inicializar conexión
-    window.addEventListener('DOMContentLoaded', connectWebSocket);
+    window.addEventListener('DOMContentLoaded', () => {
+        setupStandaloneView();
+        connectWebSocket();
+    });
 
     // Permitir pruebas manuales desde consola
     window.__testWidget = function (text, tipo) {
