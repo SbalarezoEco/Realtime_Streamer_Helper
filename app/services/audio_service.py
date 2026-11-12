@@ -7,6 +7,7 @@ bloques nuevos que consume `SpeechPipeline` (VAD Silero + transcripción local).
 
 import time
 import asyncio
+import threading
 from typing import Optional, List, Dict, Any
 from collections import deque
 import numpy as np
@@ -63,6 +64,9 @@ def get_input_devices() -> List[Dict[str, Any]]:
 
 class AudioService:
     """Servicio de captura de audio en streaming (solo memoria)."""
+
+    # Límite para abrir el micrófono (algunos controladores se cuelgan en Pa_OpenStream)
+    OPEN_TIMEOUT_SECONDS = 8.0
 
     def __init__(
         self,
@@ -187,16 +191,54 @@ class AudioService:
             if self.is_running:
                 await self.stop()
 
-            # Abrir stream con sounddevice (16kHz, mono, float32)
-            self._stream = sd.InputStream(
-                device=self.device_id,
-                channels=1,
-                samplerate=self.sample_rate,
-                dtype="float32",
-                blocksize=1600,  # ~100ms de audio por bloque
-                callback=self._audio_callback
-            )
-            self._stream.start()
+            # Abrir stream con sounddevice (16kHz, mono, float32). Pa_OpenStream es bloqueante y
+            # algunos controladores de Windows se cuelgan al abrir: se hace en un hilo con límite
+            # de tiempo para no congelar el servidor (panel, widget y gatillo).
+            def _open_stream():
+                stream = sd.InputStream(
+                    device=self.device_id,
+                    channels=1,
+                    samplerate=self.sample_rate,
+                    dtype="float32",
+                    blocksize=1600,  # ~100ms de audio por bloque
+                    callback=self._audio_callback
+                )
+                stream.start()
+                return stream
+
+            # Hilo daemon propio (no el pool por defecto): si el controlador se queda colgado,
+            # el hilo no impide cerrar el servidor.
+            loop = asyncio.get_running_loop()
+            opened: asyncio.Future = loop.create_future()
+
+            def _runner():
+                try:
+                    result = _open_stream()
+                except BaseException as err:  # noqa: BLE001 - se reenvía al bucle
+                    loop.call_soon_threadsafe(lambda: opened.done() or opened.set_exception(err))
+                    return
+                def _deliver():
+                    if opened.done():  # llegó tarde: ya se informó el error, se cierra
+                        try:
+                            result.stop()
+                            result.close()
+                        except Exception:
+                            pass
+                    else:
+                        opened.set_result(result)
+                loop.call_soon_threadsafe(_deliver)
+
+            threading.Thread(target=_runner, name="abrir-microfono", daemon=True).start()
+            try:
+                self._stream = await asyncio.wait_for(
+                    asyncio.shield(opened), timeout=self.OPEN_TIMEOUT_SECONDS
+                )
+            except asyncio.TimeoutError:
+                opened.cancel()
+                raise RuntimeError(
+                    f"el dispositivo {self.device_id if self.device_id is not None else 'predeterminado'} "
+                    f"no respondió en {self.OPEN_TIMEOUT_SECONDS:.0f} s; elige otro micrófono en el panel"
+                )
             self._running = True
             self.state.is_mic_active = True
 

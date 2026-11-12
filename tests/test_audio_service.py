@@ -93,3 +93,44 @@ async def test_audio_service_without_portaudio_explains_instead_of_crashing():
     assert "PortAudio" in result["message"]
     assert "libportaudio2" in result["message"]
     assert state.is_mic_active is False
+
+
+@pytest.mark.asyncio
+async def test_audio_service_start_does_not_freeze_when_driver_hangs():
+    """Un controlador que se cuelga al abrir el micrófono no congela el bucle: error a tiempo."""
+    import asyncio
+    import threading
+    import time
+
+    state = AppStateManager()
+    service = AudioService(state_manager=state)
+    service.OPEN_TIMEOUT_SECONDS = 0.3
+    release = threading.Event()
+
+    def hanging_open(*args, **kwargs):
+        release.wait(5)  # simula Pa_OpenStream colgado
+        return MagicMock()
+
+    fake_sd = MagicMock()
+    fake_sd.InputStream.side_effect = hanging_open
+    ticks = 0
+
+    async def ticker():
+        nonlocal ticks
+        while True:
+            ticks += 1
+            await asyncio.sleep(0.02)
+
+    with patch("app.services.audio_service.sd", fake_sd):
+        tick_task = asyncio.create_task(ticker())
+        t0 = time.monotonic()
+        result = await service.start(device_id=3, threshold=0.02)
+        elapsed = time.monotonic() - t0
+        tick_task.cancel()
+        release.set()
+
+    assert result["success"] is False
+    assert "no respondió" in result["message"]
+    assert elapsed < 2
+    assert ticks >= 5  # el bucle siguió atendiendo otras tareas mientras tanto
+    assert service.is_running is False and state.is_mic_active is False
