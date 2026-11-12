@@ -791,7 +791,8 @@ Reglas:
 1. Básate sobre todo en lo que el creador venía diciendo; usa la categoría y el título si no hay transcripción.
 2. Si hay mensajes del chat, puedes (no es obligatorio) proponer responder o comentar lo que opinó el chat.
 3. No le pidas que active el chat, que pida comentarios, likes o suscripciones, ni que haga preguntas para que los espectadores escriban.
-4. Háblale al creador en segunda persona, de forma natural y concreta.
+4. Háblale al creador en segunda persona del singular («tú»), de forma natural y concreta; no uses «cuéntanos» ni te dirijas a los espectadores.
+5. No empieces con las mismas palabras que las sugerencias ya mostradas (por ejemplo, evita repetir «Aprovecha este momento»).
 
 Responde ÚNICAMENTE con este JSON: {{"sugerencia": "..."}}"""
 
