@@ -4,7 +4,8 @@ Mientras dura la sesión:
 1. Cada ~0,25 s toma los bloques nuevos del micrófono (solo memoria).
 2. Con Silero decide si hay VOZ (no volumen) y avisa al estado (`mark_voice`), que mide
    el silencio de voz del creador y registra los periodos de silencio.
-3. Agrupa la voz en segmentos (corta tras ~0,8 s sin voz o a los 15 s) y los transcribe en
+3. Agrupa la voz en segmentos (corta tras ~2 s sin voz o a los 15 s; incluye la ventana previa
+   al inicio de la voz para no perder la primera sílaba) y los transcribe en
    local con faster-whisper, uno a la vez, en un hilo aparte.
 4. Guarda en memoria (búfer de los últimos minutos) y en SQLite solo el TEXTO con su marca de
    tiempo y el tiempo que tardó la transcripción. El audio se descarta tras transcribirlo.
@@ -32,7 +33,9 @@ class SpeechPipeline:
         db_path: Optional[str] = None,
         tick_seconds: float = 0.25,
         vad_window_seconds: float = 0.5,
-        end_of_segment_silence: float = 0.8,
+        # 0,8 s partía las frases en trozos de 1-3 s que Whisper transcribía mal (prueba con voz
+        # real, nov-2026); con 2 s los segmentos son frases completas.
+        end_of_segment_silence: float = 2.0,
         max_segment_seconds: float = 15.0,
         sample_rate: int = 16000,
         ws_manager: Optional[Any] = None,
@@ -60,6 +63,7 @@ class SpeechPipeline:
         self._segment_start_wall: float = 0.0
         self._segment_samples = 0
         self._last_speech_wall: float = 0.0
+        self._preroll: Optional[np.ndarray] = None  # última ventana sin voz (inicio de la frase)
 
         # Estadísticas para el panel y las pruebas
         self.segments_transcribed = 0
@@ -112,6 +116,7 @@ class SpeechPipeline:
         self._segment = []
         self._segment_samples = 0
         self._segment_start_wall = 0.0
+        self._preroll = None
 
     # ------------------------------------------------------------------ bucle principal
     async def _loop(self) -> None:
@@ -144,6 +149,12 @@ class SpeechPipeline:
             self._last_speech_wall = end_wall
             if not self._segment:
                 self._segment_start_wall = start_wall
+                if self._preroll is not None:
+                    # La voz suele empezar al final de la ventana anterior: se incluye
+                    self._segment.append(self._preroll)
+                    self._segment_samples += len(self._preroll)
+                    self._segment_start_wall = start_wall - len(self._preroll) / self.sample_rate
+                    self._preroll = None
             self._segment.append(window)
             self._segment_samples += len(window)
             if self._segment_samples >= self.max_segment_samples:
@@ -152,6 +163,8 @@ class SpeechPipeline:
             if self._segment:
                 self._segment.append(window)  # cola breve para no cortar la última palabra
                 self._segment_samples += len(window)
+            else:
+                self._preroll = window
             await self._maybe_close_segment(end_wall)
 
     async def _maybe_close_segment(self, now_wall: float) -> None:

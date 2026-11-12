@@ -191,6 +191,33 @@ async def test_pipeline_saves_text_segments_and_never_audio(db_file, tmp_path, m
 
 
 @pytest.mark.asyncio
+async def test_pipeline_keeps_phrases_whole_and_includes_preroll(db_file):
+    """Una pausa corta (1 s) no parte la frase y el tramo incluye la ventana anterior a la voz."""
+    await init_db(db_file)
+    state = AppStateManager()
+    await state.start_session("s_frase", condition="B")
+    model = FakeWhisperModel("frase completa")
+    transcriber, _ = fake_transcriber(model)
+    audio = MagicMock()
+    audio.drain_new_audio.return_value = []
+    pipeline = SpeechPipeline(state, audio, transcriber, vad=FakeVAD(), db_path=db_file, ws_manager=ws_mock())
+    await pipeline.start()
+    t0 = time.time()
+    chunks = [silence(0.5), voice(0.5), voice(0.5), silence(0.5), silence(0.5), voice(0.5),
+              silence(0.5), silence(0.5), silence(0.5), silence(0.5), silence(0.5)]
+    for i, chunk in enumerate(chunks):
+        await pipeline.process_blocks([(t0 + 0.5 * (i + 1), chunk)])
+    await asyncio.wait_for(pipeline.flush(), 5)
+    await pipeline.stop()
+
+    segments = await crud.get_transcript_segments("s_frase", db_file)
+    assert len(segments) == 1                      # la pausa de 1 s no la cortó en dos
+    assert len(model.calls) == 1
+    # 0,5 s previos + 1 s voz + 1 s pausa + 0,5 s voz + cola hasta el corte (>= 2 s sin voz)
+    assert segments[0]["duracion_audio_s"] >= 3.0 + 0.5
+
+
+@pytest.mark.asyncio
 async def test_resource_monitor_samples_cpu_and_ram(db_file):
     await init_db(db_file)
     state = AppStateManager()
