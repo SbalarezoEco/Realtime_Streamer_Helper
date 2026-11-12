@@ -37,7 +37,8 @@ async def test_frontend_obs_widget_endpoint():
         html = res.text
         assert "suggestion-card" in html
         assert "suggestion-text" in html
-        assert "progress-bar" in html
+        # La sugerencia queda fija (sin cuenta atrás) y las anteriores quedan en el historial
+        assert "suggestion-history" in html
         assert "/static/js/widget.js" in html
 
 

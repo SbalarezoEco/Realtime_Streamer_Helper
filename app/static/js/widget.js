@@ -2,7 +2,8 @@
  * OBS Studio Browser Source Widget Controller
  * 
  * Escucha eventos por WebSocket en /ws/widget y despliega
- * las sugerencias de interacción con auto-cierre a los 15 segundos.
+ * las sugerencias. La actual queda fija hasta la siguiente; las 2 anteriores quedan
+ * visibles y atenuadas encima (como un chat).
  */
 
 (function () {
@@ -11,7 +12,9 @@
     const card = document.getElementById('suggestion-card');
     const badge = document.getElementById('suggestion-badge');
     const textEl = document.getElementById('suggestion-text');
-    const progressBar = document.getElementById('progress-bar');
+    const historyEl = document.getElementById('suggestion-history');
+    // Sugerencias anteriores que quedan visibles (atenuadas) encima de la actual
+    const MAX_HISTORY = 2;
 
     let hideTimeout = null;
     let ws = null;
@@ -66,6 +69,18 @@
             hideTimeout = null;
         }
 
+        // La sugerencia que estaba en pantalla pasa al historial (no desaparece)
+        const previous = card.classList.contains('visible') ? textEl.textContent.trim() : '';
+        if (historyEl && previous) {
+            const item = document.createElement('div');
+            item.className = 'history-item';
+            item.textContent = previous;
+            historyEl.appendChild(item);
+            while (historyEl.childElementCount > MAX_HISTORY) {
+                historyEl.removeChild(historyEl.firstChild);
+            }
+        }
+
         // Configurar texto
         textEl.textContent = data.texto || 'Sugerencia disponible';
 
@@ -90,15 +105,6 @@
             badge.innerHTML = '<span>❄️</span> Rompehielos';
         }
 
-        // Tiempo en pantalla (por defecto 15s)
-        const timeoutSeconds = Number(data.timeout) || 15;
-
-        // Reiniciar animación de la barra de progreso
-        progressBar.style.animation = 'none';
-        // Forzar reflujo
-        void progressBar.offsetWidth;
-        progressBar.style.animation = `shrinkProgress ${timeoutSeconds}s linear forwards`;
-
         // Reproducir sonido si está habilitado
         if (data.sonido !== false) {
             playChime();
@@ -118,10 +124,8 @@
             }));
         }
 
-        // Programar ocultamiento automático
-        hideTimeout = setTimeout(() => {
-            hideSuggestion();
-        }, timeoutSeconds * 1000);
+        // Sin ocultamiento automático: la sugerencia queda fija hasta que llega la siguiente,
+        // para que el creador la lea cuando quiera.
     }
 
     /**
