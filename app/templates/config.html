@@ -53,6 +53,16 @@
     <!-- Grid de Secciones del Dashboard -->
     <main class="dashboard-grid">
 
+        <!-- Card: Sugerencias de la sesión (fijas, como un chat; la más reciente abajo) -->
+        <section class="card" style="grid-column: 1 / -1;">
+            <div class="card-header-line">
+                <h2 class="card-title">💡 Sugerencias de la sesión</h2>
+            </div>
+            <div id="suggestions-box" class="chat-window suggestions-window">
+                <div style="color: var(--text-muted); font-style: italic;">Las sugerencias aparecerán aquí y se quedan fijas durante la sesión.</div>
+            </div>
+        </section>
+
         <!-- Card: Medidor de Combustible (Fuel Meter) -->
         <section class="card" style="grid-column: 1 / -1;">
             <div class="card-header-line">

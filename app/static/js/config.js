@@ -67,6 +67,7 @@
     const whisperModelSelect = document.getElementById('whisper-model-select');
     const voiceDetectorActive = document.getElementById('voice-detector-active');
     const transcriptBox = document.getElementById('transcript-box');
+    const suggestionsBox = document.getElementById('suggestions-box');
     const streamTitleInput = document.getElementById('stream-title-input');
     const transcriptBufferInput = document.getElementById('transcript-buffer-input');
     const chatContextInput = document.getElementById('chat-context-input');
@@ -976,6 +977,10 @@
                 voiceDetectorActive.textContent = `Detector en uso: ${data.detector_voz}`;
                 voiceDetectorActive.style.color = data.detector_voz === 'silero' ? 'var(--success)' : '#F59E0B';
             }
+            if (suggestionsBox) {
+                suggestionsBox.innerHTML = '';
+                suggestionsBox.dataset.started = '1';
+            }
             showToast(`Sesión ${data.condicion || ''} iniciada: ${data.session_id}`, 'success');
             return;
         }
@@ -996,7 +1001,7 @@
             if (lastSuggestionOriginEl) {
                 lastSuggestionOriginEl.textContent = `${origin} (ahora)`;
             }
-            showToast(`Sugerencia #${data.id} de ${origin}: ${data.texto}`, 'info');
+            appendSuggestion(data, origin);
             refreshFuelMeter();
             loadProviders();
             return;
@@ -1004,7 +1009,9 @@
 
         // 6. Correspondencia estimada (léxica) tras 30 s; no indica si la sugerencia se usó
         if (data.event === 'correspondencia_estimada') {
-            showToast(`Sugerencia #${data.sugerencia_id}: correspondencia estimada ${data.score}`, 'info');
+            // Dato del estudio: se anota junto a la sugerencia, sin aviso emergente
+            const item = suggestionsBox && suggestionsBox.querySelector(`[data-id="${data.sugerencia_id}"] .suggestion-meta`);
+            if (item) item.textContent += ` · correspondencia estimada ${data.score}`;
             return;
         }
     }
@@ -1024,6 +1031,27 @@
         chatStatusPill.title = message || '';
         if (estado === 'chat_caido') chatStatusPill.style.color = '#F59E0B';
         else chatStatusPill.style.color = '';
+    }
+
+    function appendSuggestion(data, origin) {
+        if (!suggestionsBox || !data.texto) return;
+        if (suggestionsBox.dataset.started !== '1') {
+            suggestionsBox.innerHTML = '';
+            suggestionsBox.dataset.started = '1';
+        }
+        suggestionsBox.querySelectorAll('.suggestion-item.latest').forEach(el => el.classList.remove('latest'));
+        const item = document.createElement('div');
+        item.className = 'suggestion-item latest';
+        item.dataset.id = data.id;
+        item.textContent = data.texto;
+        const meta = document.createElement('span');
+        meta.className = 'suggestion-meta';
+        const hora = new Date().toLocaleTimeString('es', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+        meta.textContent = `#${data.id} · ${hora} · ${origin}`;
+        item.appendChild(meta);
+        suggestionsBox.appendChild(item);
+        while (suggestionsBox.childElementCount > 20) suggestionsBox.removeChild(suggestionsBox.firstChild);
+        suggestionsBox.scrollTop = suggestionsBox.scrollHeight;
     }
 
     function appendTranscript(text, ms) {

@@ -680,3 +680,35 @@ input[type="range"]::-webkit-slider-thumb {
     color: var(--text-muted);
     font-size: 0.78rem;
 }
+
+/* Sugerencias de la sesión: fijas y legibles (el creador las lee cuando quiere) */
+.suggestions-window {
+    height: auto;
+    max-height: 260px;
+    gap: 10px;
+}
+
+.suggestion-item {
+    font-size: 1.25rem;
+    line-height: 1.4;
+    font-weight: 600;
+    color: #F8FAFC;
+    padding: 10px 12px;
+    border-left: 4px solid #8B5CF6;
+    background: rgba(139, 92, 246, 0.08);
+    border-radius: 8px;
+}
+
+.suggestion-item.latest {
+    font-size: 1.45rem;
+    border-left-color: #F97316;
+    background: rgba(249, 115, 22, 0.10);
+}
+
+.suggestion-meta {
+    display: block;
+    font-size: 0.75rem;
+    font-weight: 400;
+    color: var(--text-muted);
+    margin-top: 4px;
+}
