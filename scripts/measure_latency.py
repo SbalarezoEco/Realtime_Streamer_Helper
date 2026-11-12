@@ -24,6 +24,12 @@ import time
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
+try:  # mismo criterio que run.py: certificados del sistema (antivirus que inspecciona HTTPS)
+    import truststore
+    truststore.inject_into_ssl()
+except ImportError:
+    pass
+
 import httpx
 
 ROOT = Path(__file__).resolve().parents[1]

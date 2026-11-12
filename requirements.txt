@@ -12,6 +12,8 @@ aiosqlite>=0.20.0
 # Chat de YouTube (sin API key) y llamadas HTTP a las IAs y al contador de espectadores
 pytchat>=0.5.5
 httpx>=0.27.0
+# Certificados del sistema para HTTPS (evita CERTIFICATE_VERIFY_FAILED con antivirus que inspeccionan HTTPS)
+truststore>=0.9
 
 # Audio: micrófono (PortAudio viene incluido en Windows; en Linux: sudo apt install libportaudio2)
 sounddevice>=0.4.6
