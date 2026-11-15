@@ -74,6 +74,7 @@
     const llmTemperatureInput = document.getElementById('llm-temperature-input');
     const llmMaxTokensInput = document.getElementById('llm-max-tokens-input');
     const singleProviderCheckbox = document.getElementById('single-provider-checkbox');
+    const reportTranscriptCheckbox = document.getElementById('report-transcript-checkbox');
     const sessionsList = document.getElementById('sessions-list');
     const btnRefreshSessions = document.getElementById('btn-refresh-sessions');
 
@@ -812,6 +813,7 @@
             if (llmTemperatureInput) llmTemperatureInput.value = cfg.llm_temperatura ?? 0.7;
             if (llmMaxTokensInput) llmMaxTokensInput.value = cfg.llm_max_tokens || 300;
             if (singleProviderCheckbox) singleProviderCheckbox.checked = cfg.llm_un_solo_proveedor !== false;
+            if (reportTranscriptCheckbox) reportTranscriptCheckbox.checked = cfg.informe_enviar_transcripcion !== false;
             if (categorySelect && cfg.categoria_stream) categorySelect.value = cfg.categoria_stream;
             if (chimeCheckbox) chimeCheckbox.checked = cfg.sonido_notificacion;
 
@@ -1379,7 +1381,8 @@
                 chat_contexto_n: num(chatContextInput, 10),
                 llm_temperatura: num(llmTemperatureInput, 0.7, parseFloat),
                 llm_max_tokens: num(llmMaxTokensInput, 300),
-                llm_un_solo_proveedor: singleProviderCheckbox ? singleProviderCheckbox.checked : true
+                llm_un_solo_proveedor: singleProviderCheckbox ? singleProviderCheckbox.checked : true,
+                informe_enviar_transcripcion: reportTranscriptCheckbox ? reportTranscriptCheckbox.checked : true
             };
 
             try {
@@ -1392,6 +1395,7 @@
                 if (data.success) {
                     showToast('Configuración guardada exitosamente', 'success');
                     await refreshFuelMeter();
+                    await loadPrivacy();
                 } else {
                     showToast('No se pudieron aplicar los cambios', 'warning');
                 }

@@ -472,7 +472,7 @@ async def analyze_session(payload: AnalyzeSessionRequest, request: Request):
         )
 
     post_stream_service: PostStreamService = request.app.state.post_stream_service
-    analysis_result = await post_stream_service.generate_analysis(target_id)
+    analysis_result = await post_stream_service.generate_analysis(target_id, save=True)
 
     return {
         "success": True,

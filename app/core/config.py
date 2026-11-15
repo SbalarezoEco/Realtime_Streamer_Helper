@@ -95,6 +95,12 @@ class Settings(BaseSettings):
         default=True, description="Piloto: un solo proveedor y modelo (sin saltar a otros proveedores)"
     )
 
+    # Informe de cierre: extracto de la transcripción que se envía al proveedor para pedir los temas
+    report_transcript_max_words: int = Field(
+        default=1500, ge=0, le=5000,
+        description="Máximo de palabras de transcripción enviadas al proveedor en el informe de cierre",
+    )
+
     # Registro del estudio
     resource_sample_seconds: int = Field(default=30, ge=5, le=600, description="Intervalo de muestreo de CPU/RAM")
     exports_dir: str = Field(default="exports", description="Carpeta local de exportaciones por sesión")

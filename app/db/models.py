@@ -33,6 +33,7 @@ CREATE TABLE IF NOT EXISTS Configuracion_Usuario (
     llm_temperatura REAL DEFAULT 0.7,
     llm_max_tokens INTEGER DEFAULT 300,
     llm_un_solo_proveedor INTEGER DEFAULT 1,
+    informe_enviar_transcripcion INTEGER DEFAULT 1,
     sal_seudonimo TEXT DEFAULT '',
     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
@@ -256,6 +257,7 @@ class UserConfigModel(BaseModel):
     llm_temperatura: float = 0.7
     llm_max_tokens: int = 300
     llm_un_solo_proveedor: bool = True
+    informe_enviar_transcripcion: bool = True
     sal_seudonimo: str = ""
     updated_at: Optional[datetime] = None
 

@@ -14,7 +14,8 @@ from app.db.crud import (
     update_provider_config,
 )
 from app.services.audio_service import get_input_devices, is_audio_backend_available, PORTAUDIO_HELP
-from app.core.privacy import DATA_NEVER_SENT, DATA_SENT_TO_PROVIDER
+from app.core.privacy import DATA_NEVER_SENT, DATA_SENT_TO_PROVIDER, REPORT_TRANSCRIPT_SENT
+from app.core.config import get_settings
 from app.core.logging_config import logger
 
 router = APIRouter(prefix="/api/config", tags=["Configuration"])
@@ -76,6 +77,7 @@ class UpdateConfigRequest(BaseModel):
     llm_temperatura: Optional[float] = Field(None, ge=0.0, le=2.0)
     llm_max_tokens: Optional[int] = Field(None, ge=32, le=4096)
     llm_un_solo_proveedor: Optional[bool] = None
+    informe_enviar_transcripcion: Optional[bool] = None
 
     @field_validator("api_key")
     @classmethod
@@ -279,10 +281,20 @@ async def privacy_summary(request: Request):
     """Qué se envía al proveedor de IA en cada disparo y qué no sale nunca del equipo."""
     llm_service = request.app.state.llm_service
     primary = llm_service.primary_provider()
+    try:
+        report_enabled = bool((await get_user_config()).informe_enviar_transcripcion)
+    except Exception:
+        report_enabled = True
+    report_line = REPORT_TRANSCRIPT_SENT.format(
+        max_words=get_settings().report_transcript_max_words,
+        estado=("Activado (se puede desactivar en la configuración)." if report_enabled
+                else "Desactivado: el informe no envía transcripción."),
+    )
     return {
         "proveedor": PROVIDERS[primary.id].nombre if primary else None,
         "modelo": primary.model if primary else None,
-        "se_envia": DATA_SENT_TO_PROVIDER,
+        "se_envia": [*DATA_SENT_TO_PROVIDER, report_line],
+        "informe_enviar_transcripcion": report_enabled,
         "nunca_se_envia": DATA_NEVER_SENT,
         "recomendacion": (
             "Si usas Groq, activa Zero Data Retention en la consola de Groq (Settings → Data Controls) "

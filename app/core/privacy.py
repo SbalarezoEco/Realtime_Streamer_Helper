@@ -12,6 +12,11 @@ DATA_SENT_TO_PROVIDER = [
     "Categoría y título del stream",
     "Las últimas 3 sugerencias de la sesión, para que no se repitan",
 ]
+# Al pedir el informe de cierre (una llamada por informe, no en cada disparo)
+REPORT_TRANSCRIPT_SENT = (
+    "Al generar el informe de cierre: un extracto de la transcripción de la sesión (hasta {max_words} "
+    "palabras repartidas a lo largo de la sesión) para listar los temas tratados. {estado}"
+)
 DATA_NEVER_SENT = [
     "Audio (se transcribe en tu PC con faster-whisper y no se guarda en disco)",
     "Nombres visibles de los espectadores",

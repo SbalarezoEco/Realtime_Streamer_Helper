@@ -74,6 +74,12 @@ ValidatorService (30 s después): correspondencia estimada (léxica) con lo que 
   activo con clave; si falla o está en pausa no se salta a otro proveedor, se usa el respaldo local.
 - Errores (429, 5xx, red, clave…) pausan al proveedor según el motivo (circuit breaker por
   proveedor, pausas persistidas en SQLite). El informe post-stream usa la misma capa.
+- Informe de cierre (`post_stream_service.py` + `silence_map.py`): «Momentos sin conversación» local
+  (silencios de voz con minuto mm:ss, duración, si hubo sugerencia y las últimas ~20 s de
+  transcripción previas) en A y B y sin IA; con IA, en la misma llamada, temas tratados (3-6) e
+  ideas para retomar (3) a partir de un extracto de hasta `REPORT_TRANSCRIPT_MAX_WORDS` palabras
+  (1 500) repartido en la sesión; desactivable con `informe_enviar_transcripcion`. Se guarda en
+  `exports/<sesion>/<sesion>_informe.json|md`.
 
 ### 3.4 Chat (2.6)
 - `pytchat` (biblioteca no oficial; repositorio archivado desde 2022). Estado `chat_ok`,

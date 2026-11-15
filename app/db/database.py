@@ -67,6 +67,7 @@ async def init_db(db_path: str | None = None) -> None:
             ("llm_temperatura", f"REAL DEFAULT {settings.default_llm_temperature}"),
             ("llm_max_tokens", f"INTEGER DEFAULT {settings.default_llm_max_tokens}"),
             ("llm_un_solo_proveedor", f"INTEGER DEFAULT {1 if settings.default_llm_single_provider else 0}"),
+            ("informe_enviar_transcripcion", "INTEGER DEFAULT 1"),
             ("sal_seudonimo", "TEXT DEFAULT ''"),
         ):
             await _add_column_if_missing(db, "Configuracion_Usuario", column, definition)

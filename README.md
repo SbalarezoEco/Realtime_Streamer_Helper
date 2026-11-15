@@ -25,6 +25,8 @@ Diseñado para un piloto A/B con microstreamers hispanohablantes (0 a ~10 espect
 
 **Qué se envía al proveedor de IA en cada disparo:** la transcripción reciente (texto de los últimos minutos), los últimos N mensajes del chat con el autor seudonimizado, la categoría y el título del stream, y las últimas 3 sugerencias para que no se repitan. El panel lo muestra en la tarjeta **🔒 Privacidad**.
 
+**Qué se envía al generar el informe de cierre** (una llamada por informe): las métricas de la sesión, las sugerencias mostradas y un **extracto de la transcripción** de la sesión (hasta 1 500 palabras por defecto, `REPORT_TRANSCRIPT_MAX_WORDS`, repartidas a lo largo de la sesión) para listar los temas tratados. El informe indica cuántas palabras se enviaron. El envío del extracto se puede desactivar en la configuración («Informe de cierre: enviar un extracto de la transcripción…», activado por defecto); sin él, el informe sale sin temas.
+
 > **Recomendación:** si usas Groq, activa **Zero Data Retention** en la consola de Groq (**Settings → Data Controls**) para que no conserve tus peticiones.
 
 ---
@@ -54,6 +56,13 @@ Al detener la sesión se escriben en `exports/<sesion>/`:
 - `<sesion>_revision.csv` (solo B) — hora y texto de cada sugerencia, con columnas vacías `utilidad_1a5` y `uso_usada_adaptada_no_usada` para que el creador las marque.
 
 La tarjeta **🧾 Sesiones del piloto** permite descargar estos archivos y **borrar los datos** de una sesión.
+
+### Informe de cierre
+
+El botón **📊 Analizar Sesión Post-Stream** genera un informe (en Markdown en el panel) que también se guarda en `exports/<sesion>/<sesion>_informe.json` y `<sesion>_informe.md`. Funciona en las condiciones A y B, y sin IA:
+
+- **Momentos sin conversación** (local, sin IA): minuto de la transmisión (mm:ss) en que empezó cada silencio de voz, su duración, si hubo sugerencia en ese periodo (solo B) y **de qué venías hablando** (las últimas ~20 s de transcripción, hasta 30 palabras). Resumen con número, duración total, media y el más largo. Si hay más de 10, se muestran los 10 más largos. Este mapa también queda en `<sesion>.json` (clave `momentos_sin_conversacion`).
+- **Temas tratados e ideas para retomar** (solo con IA): de 3 a 6 temas y 3 ideas para la próxima transmisión, pedidos en la misma llamada del informe a partir del extracto de la transcripción. Sin proveedor de IA el informe lo indica («Temas no disponibles sin proveedor de IA»).
 
 ---
 

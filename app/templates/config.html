@@ -281,6 +281,10 @@
                 <input type="checkbox" id="single-provider-checkbox" checked style="width: 18px; height: 18px;">
                 <label for="single-provider-checkbox" style="font-size: 0.85rem;">Un solo proveedor y modelo (piloto): el primero de la lista</label>
             </div>
+            <div style="display: flex; align-items: center; gap: 8px; margin-bottom: 12px;">
+                <input type="checkbox" id="report-transcript-checkbox" checked style="width: 18px; height: 18px;">
+                <label for="report-transcript-checkbox" style="font-size: 0.85rem;">Informe de cierre: enviar un extracto de la transcripción para listar los temas tratados</label>
+            </div>
 
             <div style="display: flex; gap: 16px; align-items: center; justify-content: space-between;">
                 <div class="form-group" style="flex: 1;">
@@ -402,7 +406,7 @@
                 </button>
             </div>
             <p style="color: var(--text-muted); font-size: 0.88rem; line-height: 1.5;">
-                Al terminar tu directo, presiona <strong>Analizar Sesión Post-Stream</strong> para generar un informe con el mismo proveedor del piloto (o uno local si no hay IA). Incluye la <strong>Correspondencia estimada</strong>: una comparación léxica entre cada sugerencia y lo que dijiste después; no indica si la usaste (eso se marca en el CSV de revisión).
+                Al terminar tu directo, presiona <strong>Analizar Sesión Post-Stream</strong> para generar un informe con el mismo proveedor del piloto (o uno local si no hay IA). Incluye los <strong>momentos sin conversación</strong> (cuándo te quedaste en silencio y de qué venías hablando) y, con IA, los temas tratados e ideas para retomar. También incluye la <strong>Correspondencia estimada</strong>: una comparación léxica entre cada sugerencia y lo que dijiste después; no indica si la usaste (eso se marca en el CSV de revisión).
             </p>
         </section>
 

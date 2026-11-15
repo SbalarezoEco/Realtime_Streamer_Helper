@@ -60,6 +60,7 @@ async def get_user_config(db_path: str | None = None) -> UserConfigModel:
         llm_temperatura=float(col("llm_temperatura", defaults.llm_temperatura)),
         llm_max_tokens=int(col("llm_max_tokens", defaults.llm_max_tokens)),
         llm_un_solo_proveedor=bool(col("llm_un_solo_proveedor", 1)),
+        informe_enviar_transcripcion=bool(col("informe_enviar_transcripcion", 1)),
         sal_seudonimo=col("sal_seudonimo", ""),
         updated_at=row["updated_at"]
     )
@@ -76,7 +77,7 @@ async def update_user_config(
         "cooldown_segundos", "idioma", "auto_finalizar_stream", "sonido_notificacion",
         "categoria_stream", "titulo_stream", "detector_voz", "vad_respaldo_rms", "whisper_modelo",
         "buffer_transcripcion_segundos", "chat_contexto_n", "llm_temperatura", "llm_max_tokens",
-        "llm_un_solo_proveedor",
+        "llm_un_solo_proveedor", "informe_enviar_transcripcion",
     }
     filtered_updates = {k: v for k, v in updates.items() if k in allowed_fields}
 
@@ -86,7 +87,8 @@ async def update_user_config(
     # Conversión de booleanos a enteros para SQLite
     if "auto_finalizar_stream" in filtered_updates:
         filtered_updates["auto_finalizar_stream"] = 1 if filtered_updates["auto_finalizar_stream"] else 0
-    for bool_field in ("sonido_notificacion", "vad_respaldo_rms", "llm_un_solo_proveedor"):
+    for bool_field in ("sonido_notificacion", "vad_respaldo_rms", "llm_un_solo_proveedor",
+                       "informe_enviar_transcripcion"):
         if bool_field in filtered_updates:
             filtered_updates[bool_field] = 1 if filtered_updates[bool_field] else 0
 

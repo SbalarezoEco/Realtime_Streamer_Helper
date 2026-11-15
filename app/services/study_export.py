@@ -23,6 +23,7 @@ from app.db.crud import (
     get_silence_periods,
     get_transcript_segments,
 )
+from app.services.silence_map import build_silence_map
 
 SUGGESTION_COLUMNS = [
     "id", "condicion", "texto", "fuente", "proveedor", "modelo", "tokens", "umbral_silencio_s",
@@ -119,6 +120,8 @@ async def build_session_report(session_id: str, db_path: Optional[str] = None) -
             "ram_mb": _describe([float(r["ram_mb"]) for r in resources if r["ram_mb"] is not None]),
         },
         "periodos_silencio": silences,
+        # Derivado local para el informe de cierre (no cambia lo registrado)
+        "momentos_sin_conversacion": build_silence_map(session, silences, segments, suggestions),
         "sugerencias": rows,
         "transcripcion": segments,
         "recursos": resources,
