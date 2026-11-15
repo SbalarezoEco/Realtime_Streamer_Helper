@@ -161,7 +161,7 @@ body {
 /* Layout del Grid */
 .dashboard-grid {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(360px, 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(min(360px, 100%), 1fr));
     gap: 24px;
 }
 
@@ -277,11 +277,25 @@ body {
 
 .input-with-button {
     display: flex;
+    flex-wrap: wrap;
     gap: 10px;
 }
 
 .input-with-button .form-control {
-    flex: 1;
+    flex: 1 1 200px;
+    min-width: 0;
+}
+
+/* Fila de prueba del widget (tipo + texto + Probar): se parte en varias líneas si no cabe */
+.widget-test-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+}
+
+.widget-test-row input.form-control {
+    flex: 1 1 200px;
+    min-width: 0;
 }
 
 /* Slider */
@@ -711,4 +725,20 @@ input[type="range"]::-webkit-slider-thumb {
     font-weight: 400;
     color: var(--text-muted);
     margin-top: 4px;
+}
+
+/* Pantallas angostas (móvil): menos margen para que las tarjetas no generen scroll horizontal */
+@media (max-width: 480px) {
+    body {
+        padding: 12px;
+        gap: 16px;
+    }
+
+    .dashboard-grid {
+        gap: 16px;
+    }
+
+    .card {
+        padding: 16px;
+    }
 }
