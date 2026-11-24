@@ -5,6 +5,10 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>OBS Studio Browser Source - Realtime Streamer Helper</title>
     <link rel="stylesheet" href="/static/css/widget.css">
+    <script>
+        // ?dock=1: panel privado dentro de OBS (Docks). Fondo oscuro en vez de transparente.
+        if (new URLSearchParams(location.search).has('dock')) document.documentElement.classList.add('dock');
+    </script>
 </head>
 <body>
     <div id="widget-container">

@@ -162,3 +162,39 @@ html, body {
         transform: scaleX(0);
     }
 }
+
+/* Modo dock (?dock=1): panel privado dentro de OBS. Un dock no es transparente (se veria blanco),
+   asi que toma el fondo oscuro de OBS y escala el texto al ancho del panel. */
+html.dock, html.dock body {
+    background: #1e1f26 !important;
+}
+
+html.dock body::before {
+    content: "Streamer Helper listo: la sugerencia aparece aqui cuando te quedas en silencio.";
+    position: absolute;
+    top: 50%;
+    left: 50%;
+    transform: translate(-50%, -50%);
+    width: 85%;
+    text-align: center;
+    color: rgba(255, 255, 255, 0.38);
+    font-size: 0.85rem;
+}
+
+html.dock #widget-container {
+    bottom: 8px;
+    width: calc(100% - 16px);
+}
+
+html.dock .suggestion-card {
+    padding: 10px 14px;
+    border-radius: 12px;
+}
+
+html.dock .suggestion-text {
+    font-size: clamp(1rem, 4.5vw, 1.5rem);
+}
+
+html.dock .history-item {
+    font-size: 0.9rem;
+}

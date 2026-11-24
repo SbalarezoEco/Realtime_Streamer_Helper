@@ -75,3 +75,6 @@ RULES.md
 .gemini/
 .mcp.json
 exports/
+
+# Registros locales (servidor y puente con OBS)
+logs/
