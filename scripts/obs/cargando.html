@@ -1,0 +1,44 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="UTF-8">
+<title>Streamer Helper: esperando al servidor</title>
+<!--
+  Página local para los docks de OBS. OBS abre los docks antes de que el servidor termine de arrancar
+  (lo lanza streamer_helper_obs.lua al abrir OBS) y un dock que falla se queda en «Couldn't load that page!».
+  Esta página espera a que /api/health responda y entonces abre la ruta pedida.
+  Uso: cargando.html?destino=/widget%3Fdock%3D1  o  cargando.html?destino=/config
+-->
+<style>
+  html, body { margin: 0; height: 100%; background: #1e1f26; color: rgba(255,255,255,.55);
+    font: 0.9rem 'Segoe UI', system-ui, sans-serif; display: flex; align-items: center; justify-content: center; text-align: center; }
+</style>
+</head>
+<body>
+<div id="msg">Esperando al servidor del Streamer Helper…</div>
+<script>
+  const params = new URLSearchParams(location.search);
+  const base = params.get('servidor') || 'http://127.0.0.1:8000';
+  let destino = params.get('destino') || '/config';
+  if (!destino.startsWith('/')) destino = '/' + destino;  // solo rutas del servidor local
+  let intentos = 0;
+
+  async function probar() {
+    intentos++;
+    try {
+      // no-cors: desde file:// no se puede leer la respuesta, pero la promesa solo se resuelve si el servidor contesta.
+      await fetch(base + '/api/health', { mode: 'no-cors', cache: 'no-store' });
+      location.replace(base + destino);
+      return;
+    } catch (e) {
+      if (intentos > 10) {
+        document.getElementById('msg').textContent =
+          'El servidor no responde todavía. Si tarda mucho, revisa logs\\obs_hook.log.';
+      }
+    }
+    setTimeout(probar, 2000);
+  }
+  probar();
+</script>
+</body>
+</html>
